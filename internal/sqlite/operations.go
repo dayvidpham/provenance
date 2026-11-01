@@ -678,6 +678,12 @@ func (scope *connScope) foldPreparedOperation(in journal.OperationInput, prepare
 		}
 		return res, err
 	}
+	if options.initialAssignment != nil {
+		if checkErr := scope.checkInitialAssignment(*options.initialAssignment); checkErr != nil {
+			txErr = checkErr
+			return journal.CommittedResult{}, txErr
+		}
+	}
 	// The distinct transfer path authenticates predecessor liveness only after
 	// replay/conflict admission. Generic Apply always has a nil lease here.
 	if options.assignmentTransfer != nil {

@@ -11,6 +11,7 @@ import (
 type foldOptions struct {
 	faultHook          func(effectIndex int) error
 	assignmentTransfer *assignmentTransferLease
+	initialAssignment  *journal.Effect
 	// deferStoreGates tells foldPreparedOperation to skip the two STORE-WIDE
 	// integrity gates (verifySubtypeIntegrity and verifyActorPlacement). The
 	// single-write path (applyPreparedOperation, including assignment transfer)

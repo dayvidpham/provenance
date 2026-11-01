@@ -1,0 +1,136 @@
+package provenance
+
+import (
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func initialEffect(task TaskID, assignment AssignmentID, occupant ActorID) Effect {
+	return Effect{Sort: EffectAssignmentStart, TaskID: task, SlotID: SlotOwnerResponsibility, AssignmentID: assignment, Occupant: occupant}
+}
+
+func TestInitialAssignmentReplayAndSupplement(t *testing.T) {
+	r := newRaceTracker(t)
+	task := r.createTask(t, "initial-success")
+	session := r.tr.As(r.actorA, r.boot)
+	start := initialEffect(task, "initial-success-episode", r.actorB)
+	extra := []Effect{{Sort: EffectTaskEvent, TaskID: task, EventKind: EventKind("assignment.material"), Payload: []byte(`{"started":true}`)}}
+	first, err := session.StartAssignment(start, extra, WithOperationID("initial-success-op"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := session.StartAssignment(start, extra, WithOperationID("initial-success-op"))
+	if err != nil || !replay.ShortCircuited || first.ShortCircuited {
+		t.Fatalf("first=%+v replay=%+v err=%v", first, replay, err)
+	}
+	if _, err := session.StartAssignment(initialEffect(task, "different", r.actorB), extra, WithOperationID("initial-success-op")); err == nil {
+		t.Fatal("changed replay unexpectedly succeeded")
+	}
+	assertEpisodeActive(t, r.tr, start.AssignmentID, true)
+	if n := r.countTaskEventsOfKind(t, task, EventKind("assignment.material")); n != 1 {
+		t.Fatalf("supplementary events = %d, want exactly one", n)
+	}
+	r.assertConverged(t)
+}
+
+func TestInitialAssignmentRefusesLegacyOwner(t *testing.T) {
+	r := newRaceTracker(t)
+	task := r.createTask(t, "initial-legacy")
+	r.startEpisodeAuthority(t, "legacy-start", task, "legacy-owner", r.actorA)
+	_, err := r.tr.As(r.actorA, r.boot).StartAssignment(initialEffect(task, "new-owner", r.actorB), nil, WithOperationID("initial-legacy-op"))
+	if err == nil {
+		t.Fatal("initial start accepted an existing legacy owner")
+	}
+	assertOperationAbsent(t, r.tr, "initial-legacy-op")
+	assertEpisodeCount(t, r.tr, task, 1)
+}
+
+func TestInitialAssignmentInvalidParentRollsBackSupplement(t *testing.T) {
+	r := newRaceTracker(t)
+	task := r.createTask(t, "initial-parent")
+	start := initialEffect(task, "invalid-parent-child", r.actorB)
+	start.Parent = "missing-parent"
+	extra := []Effect{{Sort: EffectTaskEvent, TaskID: task, EventKind: EventKind("assignment.material"), Payload: []byte(`{"started":true}`)}}
+	if _, err := r.tr.As(r.actorA, r.boot).StartAssignment(start, extra, WithOperationID("invalid-parent-op")); err == nil {
+		t.Fatal("missing parent unexpectedly accepted")
+	}
+	assertOperationAbsent(t, r.tr, "invalid-parent-op")
+	assertEpisodeActive(t, r.tr, start.AssignmentID, false)
+	if n := r.countTaskEventsOfKind(t, task, EventKind("assignment.material")); n != 0 {
+		t.Fatalf("supplementary events after rollback = %d", n)
+	}
+}
+
+func TestInitialAssignmentConcurrentWriters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "start.db")
+	r := newFileAssignmentTransferTracker(t, path)
+	other, err := OpenSQLite(path, WithModelRegistry(NewRegistry(nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	task := r.createTask(t, "initial-race")
+	ready := make(chan struct{})
+	var wg sync.WaitGroup
+	var errs [2]error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-ready
+		_, errs[0] = r.tr.As(r.actorA, r.boot).StartAssignment(initialEffect(task, "race-a", r.actorA), nil, WithOperationID("race-a-op"))
+	}()
+	go func() {
+		defer wg.Done()
+		<-ready
+		_, errs[1] = other.As(r.actorA, r.boot).StartAssignment(initialEffect(task, "race-b", r.actorB), nil, WithOperationID("race-b-op"))
+	}()
+	close(ready)
+	wg.Wait()
+	if (errs[0] == nil) == (errs[1] == nil) {
+		t.Fatalf("want one success: %v", errs)
+	}
+	assertEpisodeActive(t, r.tr, "race-a", errs[0] == nil)
+	assertEpisodeActive(t, r.tr, "race-b", errs[1] == nil)
+	assertEpisodeCount(t, r.tr, task, 1)
+	r.assertConverged(t)
+}
+
+func TestInitialAssignmentConcurrentClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "close.db")
+	r := newFileAssignmentTransferTracker(t, path)
+	other, err := OpenSQLite(path, WithModelRegistry(NewRegistry(nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	task := r.createTask(t, "initial-close")
+	ready := make(chan struct{})
+	var wg sync.WaitGroup
+	var startErr, closeErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-ready
+		_, startErr = r.tr.As(r.actorA, r.boot).StartAssignment(initialEffect(task, "close-race", r.actorB), nil, WithOperationID("close-race-start"))
+	}()
+	go func() {
+		defer wg.Done()
+		<-ready
+		_, closeErr = other.As(r.actorA, r.boot).CloseTask(task, "done", WithOperationID("close-race-close"))
+	}()
+	close(ready)
+	wg.Wait()
+	if (startErr == nil) == (closeErr == nil) {
+		t.Fatalf("want one success: start=%v close=%v", startErr, closeErr)
+	}
+	got, err := r.tr.Show(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (got.Status == StatusClosed) != (closeErr == nil) {
+		t.Fatalf("task status=%v start=%v close=%v", got.Status, startErr, closeErr)
+	}
+	assertEpisodeActive(t, r.tr, "close-race", startErr == nil)
+	r.assertConverged(t)
+}
