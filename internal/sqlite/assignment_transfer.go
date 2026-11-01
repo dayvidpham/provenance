@@ -34,6 +34,7 @@ type assignmentTransferLease struct {
 	previous             journal.AssignmentID
 	next                 journal.AssignmentID
 	nextOccupant         journal.ActorID
+	parent               journal.AssignmentID
 	authority            journal.JournalID
 	authenticated        bool
 	predecessorEndFolded bool
@@ -80,9 +81,6 @@ func newAssignmentTransferLease(in journal.OperationInput) (*assignmentTransferL
 	if start.Predecessor != end.AssignmentID {
 		return nil, assignmentTransferValidationError("predecessor", fmt.Sprintf("successor predecessor %q does not equal ended assignment %q", start.Predecessor, end.AssignmentID), "set the successor Predecessor to PreviousAssignmentID")
 	}
-	if start.Parent != "" {
-		return nil, assignmentTransferValidationError("parent", "assignment transfer cannot change parent-citation lineage", "leave Parent empty; transfer only succeeds the same task and slot episode")
-	}
 	if start.Occupant == (journal.ActorID{}) {
 		return nil, assignmentTransferValidationError("next-occupant", "the successor occupant is empty", "supply a nonempty registered ActorID in NextOccupant")
 	}
@@ -92,6 +90,7 @@ func newAssignmentTransferLease(in journal.OperationInput) (*assignmentTransferL
 		previous:     end.AssignmentID,
 		next:         start.AssignmentID,
 		nextOccupant: start.Occupant,
+		parent:       start.Parent,
 	}, nil
 }
 
@@ -134,6 +133,22 @@ func (scope *connScope) authenticateAssignmentTransfer(in journal.OperationInput
 	if ended {
 		return fmt.Errorf("%w: predecessor assignment %q is already ended — where: ApplyAssignmentTransfer liveness authentication; when: after replay admission inside BEGIN IMMEDIATE; impact: this losing transfer wrote nothing; fix: resolve the current active assignment and submit a new transfer operation", journal.ErrStaleEpisode, lease.previous)
 	}
+	parent, _, err := scope.episodeParent(lease.previous)
+	if err != nil {
+		return fmt.Errorf("ApplyAssignmentTransfer: read predecessor %q parent: %w", lease.previous, err)
+	}
+	if parent != lease.parent {
+		return fmt.Errorf("%w: predecessor assignment %q has parent %q, not %q — where: transfer admission; impact: nothing committed; fix: supply the predecessor's exact parent citation", journal.ErrParentCitation, lease.previous, parent, lease.parent)
+	}
+	if parent != "" {
+		ended, exists, err := scope.episodeEnded(parent)
+		if err != nil {
+			return fmt.Errorf("ApplyAssignmentTransfer: inspect parent %q: %w", parent, err)
+		}
+		if !exists || ended {
+			return fmt.Errorf("%w: parent assignment %q is no longer active — where: transfer admission inside the write transaction; impact: nothing committed; fix: resolve active lineage before transferring", journal.ErrParentCitation, parent)
+		}
+	}
 	lease.authority = *in.AuthorityJournalID
 	lease.authenticated = true
 	return nil
@@ -171,7 +186,7 @@ func (lease *assignmentTransferLease) permitsSuccessorStart(in journal.Operation
 		index == 1 && in.AuthorityJournalID != nil && *in.AuthorityJournalID == lease.authority &&
 		effect.Sort == journal.EffectAssignmentStart && effect.TaskID == lease.task &&
 		effect.SlotID == lease.slot && effect.AssignmentID == lease.next &&
-		effect.Predecessor == lease.previous && effect.Occupant == lease.nextOccupant && effect.Parent == ""
+		effect.Predecessor == lease.previous && effect.Occupant == lease.nextOccupant && effect.Parent == lease.parent
 }
 
 func (lease *assignmentTransferLease) recordFoldedEffect(effect journal.Effect, index int) error {

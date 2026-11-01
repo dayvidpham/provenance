@@ -190,6 +190,7 @@ func assignmentTransferRequestFromOperation(in journal.OperationInput) (Assignme
 		PreviousAssignmentID: end.AssignmentID,
 		NextAssignmentID:     start.AssignmentID,
 		NextOccupant:         start.Occupant,
+		Parent:               start.Parent,
 	}
 	if !reflect.DeepEqual(in.Effects, assignmentTransferEffects(request)) {
 		return AssignmentTransferRequest{}, fmt.Errorf("%w: DBOS transfer operation does not exactly encode AssignmentTransferRequest", ErrCanonicalMutation)

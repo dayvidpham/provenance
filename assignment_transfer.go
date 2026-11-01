@@ -14,6 +14,8 @@ type AssignmentTransferRequest struct {
 	PreviousAssignmentID AssignmentID
 	NextAssignmentID     AssignmentID
 	NextOccupant         ActorID
+	// Parent must equal the predecessor's parent citation, or be empty if it has none.
+	Parent AssignmentID
 }
 
 // AssignmentTransferResult is the semantic result of TransferAssignment. It
@@ -83,6 +85,7 @@ func assignmentTransferEffects(request AssignmentTransferRequest) []Effect {
 			SlotID:       request.SlotID,
 			Occupant:     request.NextOccupant,
 			Predecessor:  request.PreviousAssignmentID,
+			Parent:       request.Parent,
 		},
 	}
 }
