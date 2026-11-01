@@ -318,6 +318,7 @@ func TestAssignmentActiveTransferredEpisodeCannotBeReplaced(t *testing.T) {
 	_, err = tr.As(actor, action.AssignmentRow.JournalID).TransferAssignment(provenance.AssignmentTransferRequest{
 		TaskID: action.TaskID, SlotID: provenance.SlotOwnerResponsibility,
 		PreviousAssignmentID: action.AssignmentID, NextAssignmentID: "successor", NextOccupant: actor,
+		Parent: root.AssignmentID,
 	}, provenance.WithOperationID("transfer-exact-action"))
 	if err != nil {
 		t.Fatal(err)
