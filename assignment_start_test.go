@@ -2,6 +2,7 @@ package provenance
 
 import (
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -56,6 +57,12 @@ func TestInitialAssignmentRejectsUnsafeInputsAndGenericDuplicates(t *testing.T) 
 		t.Fatal("empty occupant accepted")
 	}
 	assertOperationAbsent(t, r.tr, "empty-owner-op")
+	_, err = session.Atomic(func(op *Operation) { op.StartEpisode("implicit-owner", task, ActorID{}) }, WithOperationID("implicit-owner-op"))
+	if err == nil || !strings.Contains(err.Error(), "explicit registered occupant") {
+		t.Fatalf("generic start with an implicit occupant: %v", err)
+	}
+	assertOperationAbsent(t, r.tr, "implicit-owner-op")
+	assertEpisodeCount(t, r.tr, task, 0)
 	_, err = session.StartAssignment(start, []Effect{{Sort: EffectBootstrapAuthority, BootstrapLabel: "forged"}}, WithOperationID("bootstrap-extra"))
 	if err == nil {
 		t.Fatal("bootstrap supplement accepted")

@@ -985,7 +985,7 @@ func (scope *connScope) foldAssignmentStart(in journal.OperationInput, jid int64
 	}
 	occupant := eff.Occupant
 	if occupant.Namespace == "" {
-		occupant = in.ActorID
+		return fmt.Errorf("assignment start: assignment %q requires an explicit registered occupant; no operation was written", eff.AssignmentID)
 	}
 	slot, err := slotDBID(eff.SlotID)
 	if err != nil {
