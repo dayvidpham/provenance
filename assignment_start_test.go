@@ -46,6 +46,63 @@ func TestInitialAssignmentRefusesLegacyOwner(t *testing.T) {
 	assertEpisodeCount(t, r.tr, task, 1)
 }
 
+func TestInitialAssignmentRejectsUnsafeInputsAndGenericDuplicates(t *testing.T) {
+	r := newRaceTracker(t)
+	task := r.createTask(t, "initial-unsafe")
+	session := r.tr.As(r.actorA, r.boot)
+	start := initialEffect(task, "safe-owner", r.actorB)
+	_, err := session.StartAssignment(initialEffect(task, "empty-owner", ActorID{}), nil, WithOperationID("empty-owner-op"))
+	if err == nil {
+		t.Fatal("empty occupant accepted")
+	}
+	assertOperationAbsent(t, r.tr, "empty-owner-op")
+	_, err = session.StartAssignment(start, []Effect{{Sort: EffectBootstrapAuthority, BootstrapLabel: "forged"}}, WithOperationID("bootstrap-extra"))
+	if err == nil {
+		t.Fatal("bootstrap supplement accepted")
+	}
+	assertOperationAbsent(t, r.tr, "bootstrap-extra")
+	if _, err := session.StartAssignment(start, nil, WithOperationID("safe-start")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = session.Atomic(func(op *Operation) { op.StartEpisode("generic-duplicate", task, r.actorA) }, WithOperationID("generic-duplicate-op"))
+	if err == nil {
+		t.Fatal("generic duplicate accepted")
+	}
+	assertOperationAbsent(t, r.tr, "generic-duplicate-op")
+}
+
+func TestInitialAssignmentParentReplayAfterCloseAndUnauthorized(t *testing.T) {
+	r := newRaceTracker(t)
+	parentTask := r.createTask(t, "start-parent")
+	task := r.createTask(t, "start-child")
+	parentAuthority := r.startEpisodeAuthority(t, "initial-parent", parentTask, "initial-root", r.actorA)
+	start := initialEffect(task, "initial-child", r.actorB)
+	start.Parent = "initial-root"
+	material := []Effect{{Sort: EffectTaskEvent, TaskID: task, EventKind: EventKind("assignment.material"), Payload: []byte(`{"started":true}`)}}
+	_, err := r.tr.As(r.actorA, parentAuthority).StartAssignment(start, material, WithOperationID("unauthorized-start"))
+	if err == nil {
+		t.Fatal("unrelated authority accepted")
+	}
+	assertOperationAbsent(t, r.tr, "unauthorized-start")
+	session := r.tr.As(r.actorA, r.boot)
+	if _, err := session.StartAssignment(start, material, WithOperationID("parented-start")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Atomic(func(op *Operation) { op.EndEpisode("initial-child", task) }, WithOperationID("end-initial-child")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.CloseTask(task, "done", WithOperationID("close-initial-child")); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := session.StartAssignment(start, material, WithOperationID("parented-start"))
+	if err != nil || !replay.ShortCircuited {
+		t.Fatalf("replay=%+v err=%v", replay, err)
+	}
+	if n := r.countTaskEventsOfKind(t, task, EventKind("assignment.material")); n != 1 {
+		t.Fatalf("material events=%d", n)
+	}
+}
+
 func TestInitialAssignmentInvalidParentRollsBackSupplement(t *testing.T) {
 	r := newRaceTracker(t)
 	task := r.createTask(t, "initial-parent")
@@ -83,7 +140,7 @@ func TestInitialAssignmentConcurrentWriters(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-ready
-		_, errs[1] = other.As(r.actorA, r.boot).StartAssignment(initialEffect(task, "race-b", r.actorB), nil, WithOperationID("race-b-op"))
+		_, errs[1] = other.As(r.actorA, r.boot).Atomic(func(op *Operation) { op.StartEpisode("race-b", task, r.actorB) }, WithOperationID("race-b-op"))
 	}()
 	close(ready)
 	wg.Wait()

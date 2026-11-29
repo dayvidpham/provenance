@@ -1,0 +1,101 @@
+package sqlite
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+// assignmentFenceDDL enforces the start rules even for a connection opened
+// by a previous writer. Only the legacy baseline transaction issues permits.
+var assignmentFenceDDL = []string{
+	`CREATE TABLE journal_assignment_fence (version INTEGER NOT NULL CHECK(version=1), historical_watermark INTEGER NOT NULL CHECK(historical_watermark>=0)) STRICT`,
+	`CREATE TABLE journal_assignment_baseline_permits (operation_id TEXT NOT NULL, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, PRIMARY KEY(operation_id, task_id, assignment_id)) STRICT, WITHOUT ROWID`,
+	`CREATE TRIGGER journal_assignment_start_fence BEFORE INSERT ON journal_authority_assignment_transitions
+	WHEN NEW.transition_id = 0
+	BEGIN
+	  SELECT RAISE(ABORT, 'assignment fence: duplicate active owner') WHERE EXISTS (
+	    SELECT 1 FROM journal_authority_assignment_episodes candidate
+	    JOIN journal_authority_assignment_episodes existing ON existing.task_id=candidate.task_id AND existing.slot_id=candidate.slot_id AND existing.assignment_id<>candidate.assignment_id
+	    WHERE candidate.assignment_id=NEW.assignment_id
+	      AND EXISTS (SELECT 1 FROM journal_authority_assignment_transitions started WHERE started.assignment_id=existing.assignment_id AND started.transition_id=0)
+	      AND NOT EXISTS (SELECT 1 FROM journal_authority_assignment_transitions ended WHERE ended.assignment_id=existing.assignment_id AND ended.transition_id=1)
+	  );
+	  SELECT RAISE(ABORT, 'assignment fence: closed task') WHERE EXISTS (
+	    SELECT 1 FROM journal_authority_assignment_episodes candidate JOIN tasks task ON task.id=candidate.task_id
+	    WHERE candidate.assignment_id=NEW.assignment_id AND task.status_id=2
+	      AND NOT EXISTS (SELECT 1 FROM journal_assignment_baseline_permits permit
+	        JOIN journal j ON j.journal_id=NEW.journal_id
+	        JOIN journal_operations op ON op.journal_id=j.produced_by_operation_journal_id
+	        WHERE permit.operation_id=op.operation_id AND permit.task_id=candidate.task_id AND permit.assignment_id=candidate.assignment_id)
+	  );
+	  SELECT RAISE(ABORT, 'assignment fence: predecessor parent differs') WHERE EXISTS (
+	    SELECT 1 FROM journal_authority_assignment_episodes candidate JOIN journal_authority_assignment_episodes predecessor ON predecessor.assignment_id=candidate.predecessor_assignment_id
+	    WHERE candidate.assignment_id=NEW.assignment_id AND NOT (candidate.parent_assignment_id IS predecessor.parent_assignment_id)
+	  );
+	  SELECT RAISE(ABORT, 'assignment fence: parent not active') WHERE EXISTS (
+	    SELECT 1 FROM journal_authority_assignment_episodes candidate WHERE candidate.assignment_id=NEW.assignment_id AND candidate.parent_assignment_id IS NOT NULL
+	      AND (NOT EXISTS (SELECT 1 FROM journal_authority_assignment_transitions started WHERE started.assignment_id=candidate.parent_assignment_id AND started.transition_id=0)
+	        OR EXISTS (SELECT 1 FROM journal_authority_assignment_transitions ended WHERE ended.assignment_id=candidate.parent_assignment_id AND ended.transition_id=1))
+	  );
+	END`,
+}
+
+func (scope *connScope) installAssignmentFence() error {
+	var watermark int64
+	if err := scope.conn.QueryRowContext(scope.ctx, `SELECT COALESCE(MAX(journal_id),0) FROM journal`).Scan(&watermark); err != nil {
+		return fmt.Errorf("read assignment fence historical watermark: %w", err)
+	}
+	for _, statement := range assignmentFenceDDL {
+		if _, err := scope.conn.ExecContext(scope.ctx, statement); err != nil {
+			return fmt.Errorf("install assignment fence: %w", err)
+		}
+	}
+	if _, err := scope.conn.ExecContext(scope.ctx, `INSERT INTO journal_assignment_fence VALUES (1, ?1)`, watermark); err != nil {
+		return fmt.Errorf("record assignment fence watermark: %w", err)
+	}
+	return nil
+}
+
+// checkAssignmentFence distinguishes a pre-fence store from a damaged fence.
+// A caller holding the writer transaction may install only the former.
+func (scope *connScope) checkAssignmentFence() (bool, error) {
+	names := []string{"journal_assignment_fence", "journal_assignment_baseline_permits", "journal_assignment_start_fence"}
+	definitions := make([]string, len(names))
+	present := 0
+	for i, name := range names {
+		err := scope.conn.QueryRowContext(scope.ctx, `SELECT sql FROM sqlite_master WHERE name=?1 AND type=?2`, name, []string{"table", "table", "trigger"}[i]).Scan(&definitions[i])
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("inspect assignment fence %q: %w", name, err)
+		}
+		present++
+	}
+	if present == 0 {
+		return false, nil
+	}
+	for i := range names {
+		if definitions[i] != assignmentFenceDDL[i] {
+			return false, fmt.Errorf("assignment fence %q is missing or altered; refusing store without repairing it — restore the complete fence from a consistent backup", names[i])
+		}
+	}
+	var count, version, watermark, maximum, permits int64
+	err := scope.conn.QueryRowContext(scope.ctx, `SELECT COUNT(*), COALESCE(MAX(version),0), COALESCE(MAX(historical_watermark),0), (SELECT COALESCE(MAX(journal_id),0) FROM journal), (SELECT COUNT(*) FROM journal_assignment_baseline_permits) FROM journal_assignment_fence`).Scan(&count, &version, &watermark, &maximum, &permits)
+	if err != nil {
+		return false, fmt.Errorf("inspect assignment fence state: %w", err)
+	}
+	if count != 1 || version != 1 || watermark > maximum || permits != 0 {
+		return false, fmt.Errorf("assignment fence state is invalid or contains a leftover baseline permit; refusing store — restore a consistent backup")
+	}
+	return true, nil
+}
+
+func (scope *connScope) ensureAssignmentFence() error {
+	present, err := scope.checkAssignmentFence()
+	if err != nil || present {
+		return err
+	}
+	return scope.installAssignmentFence()
+}

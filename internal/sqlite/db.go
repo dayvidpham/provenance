@@ -1835,6 +1835,9 @@ func (scope *connScope) ensureSchema(models []ptypes.ModelEntry) error {
 	if err := scope.ensureOperationsSchema(); err != nil {
 		return err
 	}
+	if err := scope.ensureAssignmentFence(); err != nil {
+		return err
+	}
 	// Last, after every table rebuild above: the verified-as-of ledger and its
 	// per-table change triggers. Creating them here means a rebuild that dropped a
 	// covered table has already finished, so coverage is complete when this

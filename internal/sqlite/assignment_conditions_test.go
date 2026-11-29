@@ -25,19 +25,24 @@ func TestAssignmentActiveIndexedLineageBudget(t *testing.T) {
 	var parent journal.AssignmentID
 	var assertions []journal.AssignmentActiveAssertion
 	for depth := 1; depth <= 16; depth++ {
+		// Each active owner in the chain belongs to a distinct task.
+		task := env.task
+		if parent != "" {
+			_, task = seedActorAndTask(t, env.db)
+		}
 		assignment := journal.AssignmentID(fmt.Sprintf("depth-%d", depth))
 		result, err := env.db.Apply(journal.OperationInput{
 			OperationID: journal.OperationID(assignment), ActorID: env.act,
 			AuthorityJournalID: &env.boot, CommandDigest: []byte(assignment),
 			Effects: []journal.Effect{{Sort: journal.EffectAssignmentStart,
-				AssignmentID: assignment, TaskID: env.task, Occupant: env.act,
+				AssignmentID: assignment, TaskID: task, Occupant: env.act,
 				SlotID: journal.SlotOwnerResponsibility, Parent: parent, ResultSlot: "authority"}},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		assertion := journal.AssignmentActiveAssertion{
-			AssignmentID: assignment, TaskID: env.task, Occupant: env.act,
+			AssignmentID: assignment, TaskID: task, Occupant: env.act,
 			SlotID: journal.SlotOwnerResponsibility, AuthorityJournalID: result.ResultSlots[0].ProducedJournalID,
 		}
 		if parent != "" {

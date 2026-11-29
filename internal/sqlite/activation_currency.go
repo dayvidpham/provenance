@@ -83,6 +83,9 @@ var expectedActivationObjects = []activationSchemaObject{
 	{"table", "journal_authority_bootstraps"},
 	{"table", "journal_authority_assignment_episodes"},
 	{"table", "journal_authority_assignment_transitions"},
+	{"table", "journal_assignment_fence"},
+	{"table", "journal_assignment_baseline_permits"},
+	{"trigger", "journal_assignment_start_fence"},
 	{"table", "journal_decisions"},
 	{"table", "journal_evidence"},
 	{"trigger", "journal_operations_canonical_insert"},
@@ -159,6 +162,7 @@ const (
 func (scope *connScope) activationWouldChangeNothing(models []ptypes.ModelEntry) bool {
 	checks := []func() (bool, error){
 		scope.activationSchemaObjectsCurrent,
+		scope.checkAssignmentFence,
 		scope.activationIDFormatCurrent,
 		scope.activationOperationsSchemaCurrent,
 		scope.activationFactContextSchemaCurrent,

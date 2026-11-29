@@ -158,6 +158,8 @@ var verifiedCoveredTableNames = []string{
 	"journal_authority_bootstraps",
 	"journal_authority_assignment_episodes",
 	"journal_authority_assignment_transitions",
+	"journal_assignment_fence",
+	"journal_assignment_baseline_permits",
 	"journal_decisions",
 	"journal_evidence",
 	"journal_decision_contexts",

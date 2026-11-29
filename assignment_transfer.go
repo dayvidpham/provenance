@@ -60,14 +60,18 @@ func (s *Session) TransferAssignment(request AssignmentTransferRequest, opts ...
 // resolveAssignmentTransfer is shared by the direct and DBOS entry points so
 // both bind the same semantic request to the operation identity.
 func (s *Session) resolveAssignmentTransfer(request AssignmentTransferRequest, opts []ApplyOption) applyConfig {
-	return s.resolve(opts,
+	args := []string{
 		"assignment-transfer",
 		request.TaskID.String(),
 		string(request.SlotID),
 		string(request.PreviousAssignmentID),
 		string(request.NextAssignmentID),
 		request.NextOccupant.String(),
-	)
+	}
+	if request.Parent != "" {
+		args = append(args, string(request.Parent))
+	}
+	return s.resolve(opts, args...)
 }
 
 func assignmentTransferEffects(request AssignmentTransferRequest) []Effect {
