@@ -15,9 +15,12 @@ import (
 //
 // Static SQL architecture: all SQL strings are returned by selector methods on
 // the closed factSelectorKind integer enum (satisfying the
-// TestProductionSQLUsesDirectStaticSinks requirement). Variable-length filters
-// (actor IDs, operation IDs, required contexts) use json_each with positional
-// args; optional task-scope and list filters use the (NOT ?N OR ...) pattern.
+// TestProductionSQLTextIsDecidableFromSource requirement). Variable-length
+// filters (actor IDs, operation IDs, required contexts) use json_each with
+// positional args; optional task-scope and list filters use the (NOT ?N OR ...)
+// pattern. A multi-kind page executes the static single-kind statement once per
+// requested kind and merges the bounded heads in Go, so no statement text is
+// assembled from a runtime kind count.
 //
 // Task scope parameterization:
 //   ?2 filterByTaskScope: 0 = Any (no filter); 1 = apply task scope
@@ -58,23 +61,26 @@ type factMatchBinding struct {
 	args         []any
 }
 
-// pageMatchSQL is the bounded multi-kind form of the shared matcher. The
-// subtype and context relation come only from the closed enum; kind values are
-// data in a bounded JSON array. The result shape is the page-row shape that the
-// .1.4 query layer can scan without reimplementing predicates or bindings.
-func (k factSelectorKind) pageMatchSQL() string {
+// singleKindPageSQL is one kind's bounded page query: the same candidate
+// branch pageMatchSQL used to emit, wrapped by the same outer projection. The
+// caller executes it once per requested kind and merges the per-kind heads in
+// Go, which keeps the SQL text a compile-time literal while preserving the
+// index-ordered, LIMIT-bounded scan per kind that the multi-kind IN form lost.
+func (k factSelectorKind) singleKindPageSQL() string {
 	switch k {
 	case factSelectorDecision:
 		return `WITH candidates AS (
- SELECT d.journal_id
+ SELECT journal_id FROM (
+SELECT d.journal_id
  FROM journal_decisions d
- LEFT JOIN journal_attributed ja ON ja.journal_id = d.journal_id
+ LEFT JOIN journal ja ON ja.journal_id = d.journal_id
+ LEFT JOIN journal ja_anchor ON ja_anchor.journal_id = ja.produced_by_operation_journal_id
  LEFT JOIN journal_operations jo ON jo.journal_id = ja.produced_by_operation_journal_id
  WHERE d.journal_id <= ?1
    AND d.journal_id > ?2
-   AND d.decision_kind IN (SELECT value FROM json_each(?3))
+   AND d.decision_kind = ?16
    AND (NOT ?4 OR d.task_id IS ?5)
-   AND (NOT ?6 OR ja.effective_actor_id IN (SELECT value FROM json_each(?7)) OR ja.journal_id IS ?15 OR ja.effective_actor_id IS ?15)
+   AND (NOT ?6 OR COALESCE(ja.actor_id, ja_anchor.actor_id) IN (SELECT value FROM json_each(?7)) OR ja.journal_id IS ?15 OR COALESCE(ja.actor_id, ja_anchor.actor_id) IS ?15)
    AND (NOT ?8 OR jo.operation_id IN (SELECT value FROM json_each(?9)) OR ja.journal_id IS ?15 OR jo.journal_id IS ?15 OR jo.operation_id IS ?15)
    AND (NOT ?10 OR (SELECT COUNT(*) FROM json_each(?11) f
         WHERE EXISTS (SELECT ?10 FROM journal_decision_contexts c
@@ -83,32 +89,37 @@ func (k factSelectorKind) pageMatchSQL() string {
                         AND c.context_identity = json_extract(f.value,?13))) = ?10)
  ORDER BY d.journal_id ASC
  LIMIT ?14
+ )
 )
 SELECT d.journal_id, j.recorded_at, d.task_id, d.decision_kind,
-       d.payload, ja.effective_actor_id, jo.operation_id,
+       d.payload, COALESCE(ja.actor_id, ja_anchor.actor_id), jo.operation_id,
        ja.produced_by_operation_journal_id,
        j.journal_id, j.kind_id, j.produced_by_operation_journal_id,
-       ja.journal_id, ja.kind_id, ja.effective_actor_id,
+       ja.journal_id, ja.kind_id, COALESCE(ja.actor_id, ja_anchor.actor_id),
        ja.produced_by_operation_journal_id,
        jo.journal_id, jo.operation_id, opj.kind_id
 FROM candidates c
 JOIN journal_decisions d ON d.journal_id = c.journal_id
 LEFT JOIN journal j ON j.journal_id = d.journal_id
-LEFT JOIN journal_attributed ja ON ja.journal_id = d.journal_id
+LEFT JOIN journal ja ON ja.journal_id = d.journal_id
+ LEFT JOIN journal ja_anchor ON ja_anchor.journal_id = ja.produced_by_operation_journal_id
 LEFT JOIN journal_operations jo ON jo.journal_id = j.produced_by_operation_journal_id
 LEFT JOIN journal opj ON opj.journal_id = jo.journal_id
-ORDER BY d.journal_id ASC`
+ORDER BY c.journal_id ASC
+LIMIT ?14`
 	case factSelectorEvidence:
 		return `WITH candidates AS (
- SELECT e.journal_id
+ SELECT journal_id FROM (
+SELECT e.journal_id
  FROM journal_evidence e
- LEFT JOIN journal_attributed ja ON ja.journal_id = e.journal_id
+ LEFT JOIN journal ja ON ja.journal_id = e.journal_id
+ LEFT JOIN journal ja_anchor ON ja_anchor.journal_id = ja.produced_by_operation_journal_id
  LEFT JOIN journal_operations jo ON jo.journal_id = ja.produced_by_operation_journal_id
  WHERE e.journal_id <= ?1
    AND e.journal_id > ?2
-   AND e.evidence_kind IN (SELECT value FROM json_each(?3))
+   AND e.evidence_kind = ?16
    AND (NOT ?4 OR e.task_id IS ?5)
-   AND (NOT ?6 OR ja.effective_actor_id IN (SELECT value FROM json_each(?7)) OR ja.journal_id IS ?15 OR ja.effective_actor_id IS ?15)
+   AND (NOT ?6 OR COALESCE(ja.actor_id, ja_anchor.actor_id) IN (SELECT value FROM json_each(?7)) OR ja.journal_id IS ?15 OR COALESCE(ja.actor_id, ja_anchor.actor_id) IS ?15)
    AND (NOT ?8 OR jo.operation_id IN (SELECT value FROM json_each(?9)) OR ja.journal_id IS ?15 OR jo.journal_id IS ?15 OR jo.operation_id IS ?15)
    AND (NOT ?10 OR (SELECT COUNT(*) FROM json_each(?11) f
         WHERE EXISTS (SELECT ?10 FROM journal_evidence_contexts c
@@ -117,25 +128,32 @@ ORDER BY d.journal_id ASC`
                         AND c.context_identity = json_extract(f.value,?13))) = ?10)
  ORDER BY e.journal_id ASC
  LIMIT ?14
+ )
 )
 SELECT e.journal_id, j.recorded_at, e.task_id, e.evidence_kind,
-       e.content_digest, e.payload, ja.effective_actor_id, jo.operation_id,
+       e.content_digest, e.payload, COALESCE(ja.actor_id, ja_anchor.actor_id), jo.operation_id,
        ja.produced_by_operation_journal_id,
        j.journal_id, j.kind_id, j.produced_by_operation_journal_id,
-       ja.journal_id, ja.kind_id, ja.effective_actor_id,
+       ja.journal_id, ja.kind_id, COALESCE(ja.actor_id, ja_anchor.actor_id),
        ja.produced_by_operation_journal_id,
        jo.journal_id, jo.operation_id, opj.kind_id
 FROM candidates c
 JOIN journal_evidence e ON e.journal_id = c.journal_id
 LEFT JOIN journal j ON j.journal_id = e.journal_id
-LEFT JOIN journal_attributed ja ON ja.journal_id = e.journal_id
+LEFT JOIN journal ja ON ja.journal_id = e.journal_id
+ LEFT JOIN journal ja_anchor ON ja_anchor.journal_id = ja.produced_by_operation_journal_id
 LEFT JOIN journal_operations jo ON jo.journal_id = j.produced_by_operation_journal_id
 LEFT JOIN journal opj ON opj.journal_id = jo.journal_id
-ORDER BY e.journal_id ASC`
+ORDER BY c.journal_id ASC
+LIMIT ?14`
 	default:
 		panic("unknown factSelectorKind")
 	}
 }
+
+// firstPageKindParam is the first parameter slot after the shared page
+// predicate (?1..?15). The single-kind page query binds its kind there.
+const firstPageKindParam = 16
 
 // latestMatchSQL returns the static SQL to find the MAX(journal_id) matching
 // the selector. Uses positional parameters:
@@ -154,12 +172,13 @@ func (k factSelectorKind) latestMatchSQL() string {
 	switch k {
 	case factSelectorDecision:
 		return `SELECT MAX(d.journal_id) FROM journal_decisions d
-			JOIN journal_attributed ja ON ja.journal_id = d.journal_id
+			JOIN journal ja ON ja.journal_id = d.journal_id
+			JOIN journal ja_anchor ON ja_anchor.journal_id = ja.produced_by_operation_journal_id
 			JOIN journal_operations jo ON jo.journal_id = ja.produced_by_operation_journal_id
 			WHERE d.decision_kind = ?10
 			  AND (NOT ?1 OR d.journal_id <= ?1)
 			  AND (NOT ?2 OR d.task_id IS ?3)
-			  AND (NOT ?4 OR ja.effective_actor_id IN (SELECT value FROM json_each(?5)))
+			  AND (NOT ?4 OR COALESCE(ja.actor_id, ja_anchor.actor_id) IN (SELECT value FROM json_each(?5)))
 			  AND (NOT ?6 OR jo.operation_id IN (SELECT value FROM json_each(?7)))
 			  AND ((NOT ?8) OR (SELECT COUNT(*) FROM json_each(?9) f
 			       WHERE EXISTS (SELECT ?8 FROM journal_decision_contexts c
@@ -168,12 +187,13 @@ func (k factSelectorKind) latestMatchSQL() string {
 			                       AND c.context_identity = json_extract(f.value,?12))) = ?8)`
 	case factSelectorEvidence:
 		return `SELECT MAX(e.journal_id) FROM journal_evidence e
-			JOIN journal_attributed ja ON ja.journal_id = e.journal_id
+			JOIN journal ja ON ja.journal_id = e.journal_id
+			JOIN journal ja_anchor ON ja_anchor.journal_id = ja.produced_by_operation_journal_id
 			JOIN journal_operations jo ON jo.journal_id = ja.produced_by_operation_journal_id
 			WHERE e.evidence_kind = ?10
 			  AND (NOT ?1 OR e.journal_id <= ?1)
 			  AND (NOT ?2 OR e.task_id IS ?3)
-			  AND (NOT ?4 OR ja.effective_actor_id IN (SELECT value FROM json_each(?5)))
+			  AND (NOT ?4 OR COALESCE(ja.actor_id, ja_anchor.actor_id) IN (SELECT value FROM json_each(?5)))
 			  AND (NOT ?6 OR jo.operation_id IN (SELECT value FROM json_each(?7)))
 			  AND ((NOT ?8) OR (SELECT COUNT(*) FROM json_each(?9) f
 			       WHERE EXISTS (SELECT ?8 FROM journal_evidence_contexts c
@@ -192,12 +212,13 @@ func (k factSelectorKind) exactMatchSQL() string {
 	switch k {
 	case factSelectorDecision:
 		return `SELECT d.journal_id FROM journal_decisions d
-			JOIN journal_attributed ja ON ja.journal_id = d.journal_id
+			JOIN journal ja ON ja.journal_id = d.journal_id
+			JOIN journal ja_anchor ON ja_anchor.journal_id = ja.produced_by_operation_journal_id
 			JOIN journal_operations jo ON jo.journal_id = ja.produced_by_operation_journal_id
 			WHERE d.journal_id = ?13
 			  AND d.decision_kind = ?10
 			  AND (NOT ?2 OR d.task_id IS ?3)
-			  AND (NOT ?4 OR ja.effective_actor_id IN (SELECT value FROM json_each(?5)))
+			  AND (NOT ?4 OR COALESCE(ja.actor_id, ja_anchor.actor_id) IN (SELECT value FROM json_each(?5)))
 			  AND (NOT ?6 OR jo.operation_id IN (SELECT value FROM json_each(?7)))
 			  AND ((NOT ?8) OR (SELECT COUNT(*) FROM json_each(?9) f
 			       WHERE EXISTS (SELECT ?8 FROM journal_decision_contexts c
@@ -206,12 +227,13 @@ func (k factSelectorKind) exactMatchSQL() string {
 			                       AND c.context_identity = json_extract(f.value,?12))) = ?8)`
 	case factSelectorEvidence:
 		return `SELECT e.journal_id FROM journal_evidence e
-			JOIN journal_attributed ja ON ja.journal_id = e.journal_id
+			JOIN journal ja ON ja.journal_id = e.journal_id
+			JOIN journal ja_anchor ON ja_anchor.journal_id = ja.produced_by_operation_journal_id
 			JOIN journal_operations jo ON jo.journal_id = ja.produced_by_operation_journal_id
 			WHERE e.journal_id = ?13
 			  AND e.evidence_kind = ?10
 			  AND (NOT ?2 OR e.task_id IS ?3)
-			  AND (NOT ?4 OR ja.effective_actor_id IN (SELECT value FROM json_each(?5)))
+			  AND (NOT ?4 OR COALESCE(ja.actor_id, ja_anchor.actor_id) IN (SELECT value FROM json_each(?5)))
 			  AND (NOT ?6 OR jo.operation_id IN (SELECT value FROM json_each(?7)))
 			  AND ((NOT ?8) OR (SELECT COUNT(*) FROM json_each(?9) f
 			       WHERE EXISTS (SELECT ?8 FROM journal_evidence_contexts c
@@ -488,6 +510,20 @@ func buildFactMatchBinding(sel journal.FactSelector, snapshotMax, afterJournal j
 // are: snapshot, exclusive cursor, kind JSON, then the normalized filter slots
 // shared with buildSelectorArgs, followed by LIMIT and a NULL sentinel used by
 // the fail-closed LEFT JOIN guards.
+// dedupeFactPageKinds removes repeated kinds while keeping the caller's order.
+func dedupeFactPageKinds(kinds []string) []string {
+	seen := make(map[string]struct{}, len(kinds))
+	unique := make([]string, 0, len(kinds))
+	for _, kind := range kinds {
+		if _, ok := seen[kind]; ok {
+			continue
+		}
+		seen[kind] = struct{}{}
+		unique = append(unique, kind)
+	}
+	return unique
+}
+
 func buildFactPageMatchBinding(kind factSelectorKind, page journal.FactPageRequest, filter journal.FactFilter, kinds []string) (factMatchBinding, error) {
 	if kind != factSelectorDecision && kind != factSelectorEvidence {
 		return factMatchBinding{}, fmt.Errorf("fact matcher: unknown page subtype %d — where: page binding; when: dispatch; impact: no page was queried; fix: use the closed decision or evidence subtype", kind)
@@ -517,15 +553,20 @@ func buildFactPageMatchBinding(kind factSelectorKind, page journal.FactPageReque
 	if err != nil {
 		return factMatchBinding{}, err
 	}
-	kindJSON, err := json.Marshal(kinds)
-	if err != nil {
-		return factMatchBinding{}, fmt.Errorf("fact matcher: encode page kind set: %w", err)
-	}
-	args := []any{singleArgs[0], int64(page.AfterJournalID), string(kindJSON)}
+	// IN de-duplicates a repeated kind; UNION ALL would return the row once per
+	// branch, so the duplicates are removed here and the page shape is unchanged.
+	kinds = dedupeFactPageKinds(kinds)
+	// ?3 carried the kind JSON for the old IN predicate and is now unused. It is
+	// still bound (nil) so the shared ?1..?15 layout stays stable; each single-kind
+	// execution binds its one kind at ?16.
+	args := []any{singleArgs[0], int64(page.AfterJournalID), nil}
 	args = append(args, singleArgs[1:9]...)
 	args = append(args, singleArgs[10:]...)
 	args = append(args, page.Limit+1)
 	args = append(args, nil)
+	for _, kindValue := range kinds {
+		args = append(args, kindValue)
+	}
 	return factMatchBinding{
 		form: factMatchPage, kind: kind, contexts: kind.contextRelation(), snapshotMax: page.SnapshotMaxJournalID,
 		afterJournal: page.AfterJournalID, pageKinds: append([]string(nil), kinds...), pageLimit: page.Limit + 1,

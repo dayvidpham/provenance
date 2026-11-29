@@ -616,7 +616,10 @@ func TestFactMatcherLookupFailureRollsBackCleanly(t *testing.T) {
 	if _, err := scope.conn.ExecContext(scope.ctx, "BEGIN IMMEDIATE"); err != nil {
 		t.Fatalf("begin lookup-failure transaction: %v", err)
 	}
-	if _, err := scope.conn.ExecContext(scope.ctx, "DROP VIEW journal_attributed"); err != nil {
+	// The matcher no longer reads the journal_attributed view (it inlines it so
+	// SQLite does not materialize the view per page), so the injected failure
+	// drops a table the statement still reads.
+	if _, err := scope.conn.ExecContext(scope.ctx, "DROP TABLE journal_decisions"); err != nil {
 		t.Fatalf("drop matcher dependency in transaction: %v", err)
 	}
 	_, _, lookupErr := evaluateExactFactSelector(scope, sel, 1)
@@ -782,21 +785,13 @@ func TestFactConditionsRequireSubtypeOwnedContexts(t *testing.T) {
 }
 
 func factPageBindingIDs(scope *connScope, binding factMatchBinding) ([]journal.JournalID, error) {
-	rows, err := scope.conn.QueryContext(scope.ctx, binding.kind.pageMatchSQL(), binding.args...)
+	rows, err := readFactPageInTransaction(scope.ctx, scope.conn, binding)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	ids := make([]journal.JournalID, 0)
-	for rows.Next() {
-		row, err := scanFactPageRow(rows, binding.kind)
-		if err != nil {
-			return nil, err
-		}
+	ids := make([]journal.JournalID, 0, len(rows))
+	for _, row := range rows {
 		ids = append(ids, row.journalID)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 	return ids, nil
 }

@@ -151,6 +151,14 @@ func (target projectionTarget) label() string {
 // the scope's lifetime; release returns it to database/sql exactly once.
 type connScope struct {
 	conn             sqlConnection
+	stmts            map[stmtKey]*sql.Stmt
+	cacheReplay      bool
+	replayRow        *replayScanRow
+	replayAnchor     replayAnchorCache
+	replayDecoded    *decodedReplayRow
+	replayBatchSize  int
+	replayObserver   func(replayObservation)
+	replayCaller     string
 	ctx              context.Context
 	projectionTarget projectionTarget
 	releaseOnce      sync.Once
@@ -174,6 +182,16 @@ type connScope struct {
 	// ledger there (open_verified.go): there is no earlier verification for a
 	// store that is re-created on every open.
 	ephemeralStore bool
+	// prefix is the verified-prefix trust armed for the whole-store verification
+	// in progress (verified_prefix.go). It is the zero value, which trusts
+	// nothing, everywhere else.
+	prefix verifiedPrefixTrust
+	// canonicalOperationsVisited and factContextOperationsVisited count the
+	// operations the two canonical validators walked. They are written on the
+	// scope's owning goroutine and read by tests to prove a trusted prefix was
+	// skipped.
+	canonicalOperationsVisited   int
+	factContextOperationsVisited int
 }
 
 // BorrowedActivationConfig applies only while opening a borrowed store. Zero
@@ -190,6 +208,7 @@ func (scope *connScope) release() {
 		return
 	}
 	scope.releaseOnce.Do(func() {
+		_ = scope.closeStmts(projectionTargetLive, true)
 		if scope.releaseFunc != nil {
 			scope.releaseFunc()
 		}
@@ -203,6 +222,7 @@ func (scope *connScope) discard() {
 	if scope == nil || scope.conn == nil {
 		return
 	}
+	_ = scope.closeStmts(projectionTargetLive, true)
 	scope.markBad()
 	scope.release()
 }
@@ -348,6 +368,12 @@ func (db *DB) Close() error {
 // returns a ready runtime pool. :memory: receives a process-unique shared-cache
 // name so parallel opens remain isolated.
 func Open(dbPath string, models []ptypes.ModelEntry) (*DB, error) {
+	return openWithReplayObserver(dbPath, models, nil)
+}
+
+// openWithReplayObserver is the same production Open path, with an optional
+// per-call measurement observer. It does not alter path selection.
+func openWithReplayObserver(dbPath string, models []ptypes.ModelEntry, observer func(replayObservation)) (*DB, error) {
 	target, err := resolveOpenTarget(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite.Open: resolve %q: %w", dbPath, err)
@@ -360,7 +386,7 @@ func Open(dbPath string, models []ptypes.ModelEntry) (*DB, error) {
 			return nil, fmt.Errorf("sqlite.Open: inspect path %q before read-only preflight: %w", target.path, err)
 		}
 		if existed {
-			existingJournal, err = preflightExistingReadOnly(target, models)
+			existingJournal, err = preflightExistingReadOnly(target, models, observer)
 			if err != nil {
 				return nil, fmt.Errorf("sqlite.Open: read-only startup preflight failed on %q: %w", target.display, err)
 			}
@@ -368,9 +394,9 @@ func Open(dbPath string, models []ptypes.ModelEntry) (*DB, error) {
 	}
 
 	if target.isMemory {
-		return openInMemory(target, models)
+		return openInMemory(target, models, observer)
 	}
-	return openFileBacked(target, existingJournal, models)
+	return openFileBacked(target, existingJournal, models, observer)
 }
 
 // OpenBorrowed activates Provenance's schema on a caller-owned Modernc
@@ -646,7 +672,7 @@ func openConfiguredSQLDB(dsn string, maxConns int) (*sql.DB, error) {
 	return db, nil
 }
 
-func openInMemory(target openTarget, models []ptypes.ModelEntry) (*DB, error) {
+func openInMemory(target openTarget, models []ptypes.ModelEntry, observer func(replayObservation)) (*DB, error) {
 	runtime, err := openConfiguredSQLDB(target.runtimeDSN, memoryPoolSize)
 	if err != nil {
 		return nil, fmt.Errorf("open in-memory runtime pool %q: %w", target.display, err)
@@ -657,6 +683,7 @@ func openInMemory(target openTarget, models []ptypes.ModelEntry) (*DB, error) {
 		return nil, fmt.Errorf("lease in-memory activation connection %q: %w", target.display, err)
 	}
 	activation := borrowConnScope(activationConn, projectionTargetLive)
+	activation.replayObserver = observer
 	// A process-unique memory database never outlives the open that created it, so
 	// there is no earlier verification for the verified-as-of ledger to accelerate
 	// and activation does not create it here (open_verified.go). That keeps the
@@ -677,7 +704,7 @@ func openInMemory(target openTarget, models []ptypes.ModelEntry) (*DB, error) {
 	return &DB{db: runtime, ownsPool: true, timingDatabaseKnown: true}, nil
 }
 
-func openFileBacked(target openTarget, existingJournal bool, models []ptypes.ModelEntry) (*DB, error) {
+func openFileBacked(target openTarget, existingJournal bool, models []ptypes.ModelEntry, observer func(replayObservation)) (*DB, error) {
 	activationDB, err := openConfiguredSQLDB(target.activationDSN, 1)
 	if err != nil {
 		return nil, fmt.Errorf("open activation connection for %q: %w", target.display, err)
@@ -688,6 +715,7 @@ func openFileBacked(target openTarget, existingJournal bool, models []ptypes.Mod
 		return nil, fmt.Errorf("lease activation connection for %q: %w", target.display, err)
 	}
 	activation := borrowConnScope(activationConn, projectionTargetLive)
+	activation.replayObserver = observer
 	timingPath, timingKnown := sqlTimingDatabase(context.Background(), activationConn)
 
 	actualExisting, err := activation.tableExists("journal")
@@ -935,16 +963,41 @@ func activateSchema(scope *connScope, models []ptypes.ModelEntry, policy activat
 		if err := initializeEmptyIDFormat(scope.ctx, scope.conn); err != nil {
 			return err
 		}
+		prefixTableExisted, err := scope.tableExists(verifiedPrefixTable)
+		if err != nil {
+			return fmt.Errorf("inspect verified prefix before schema activation: %w", err)
+		}
 		scope.observeActivation("schema")
 		if err := scope.ensureSchema(models); err != nil {
 			return fmt.Errorf("apply schema: %w", err)
 		}
+		// ensureSchema installed the per-table vector tables and this build's
+		// trigger bodies. If the ledger still proves the store as it stands — the
+		// ordinary case for a v3 store being upgraded, and for a structural repair
+		// that changed no data — adopt that proof instead of re-verifying the whole
+		// journal. Adoption never advances verified_count or verified_at.
+		if adopted, err := scope.adoptCurrentVerifiedLedger(!prefixTableExisted); err != nil {
+			return err
+		} else if adopted {
+			return nil
+		}
+		// The whole-store verification below may trust the verified journal
+		// prefix and validate only the rows above it (verified_prefix.go). The
+		// trust is resolved inside this write transaction, so it describes the
+		// state the verification reads, and it is disarmed before the ledger is
+		// rewritten.
+		releasePrefix := scope.trustVerifiedPrefix()
+		defer releasePrefix()
 		if err := scope.verifyIntegrity(); err != nil {
 			return fmt.Errorf("whole-journal integrity: %w", err)
 		}
-		if _, err := scope.replayProjections(); err != nil {
-			return fmt.Errorf("journal replay: %w", err)
+		scope.replayCaller = "locked_activation"
+		_, replayErr := scope.replayProjectionsVerifiedFactContexts(false)
+		scope.replayCaller = ""
+		if replayErr != nil {
+			return fmt.Errorf("journal replay: %w", replayErr)
 		}
+		releasePrefix()
 		// The ledger is written in THIS transaction, after the same verification
 		// activation just ran, so the durable "verified as of" record and the
 		// writes that make it true commit or roll back together.
@@ -1777,6 +1830,15 @@ func (scope *connScope) setSynchronousNormal() error {
 
 // Schema DDL -----------------------------------------------------------------
 
+const (
+	providersDDL = "CREATE TABLE IF NOT EXISTS providers (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT"
+	mlModelsDDL  = `CREATE TABLE IF NOT EXISTS ml_models (
+			id INTEGER PRIMARY KEY, provider_id INTEGER NOT NULL REFERENCES providers(id), name TEXT NOT NULL,
+			UNIQUE (provider_id, name)) STRICT`
+	agentsDDL   = "CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, kind_id INTEGER NOT NULL REFERENCES agent_kinds(id)) STRICT"
+	agentsMLDDL = "CREATE TABLE IF NOT EXISTS agents_ml (agent_id TEXT PRIMARY KEY REFERENCES agents(id), role_id INTEGER NOT NULL REFERENCES roles(id), model_id INTEGER NOT NULL REFERENCES ml_models(id)) STRICT, WITHOUT ROWID"
+)
+
 func (scope *connScope) ensureSchema(models []ptypes.ModelEntry) error {
 	ddl := []string{
 		"CREATE TABLE IF NOT EXISTS statuses (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT",
@@ -1784,16 +1846,14 @@ func (scope *connScope) ensureSchema(models []ptypes.ModelEntry) error {
 		"CREATE TABLE IF NOT EXISTS task_types (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT",
 		"CREATE TABLE IF NOT EXISTS edge_kinds (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT",
 		"CREATE TABLE IF NOT EXISTS agent_kinds (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT",
-		"CREATE TABLE IF NOT EXISTS providers (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT",
+		providersDDL,
 		"CREATE TABLE IF NOT EXISTS roles (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT",
 		"CREATE TABLE IF NOT EXISTS phases (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT",
 		"CREATE TABLE IF NOT EXISTS stages (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT",
-		`CREATE TABLE IF NOT EXISTS ml_models (
-			id INTEGER PRIMARY KEY, provider_id INTEGER NOT NULL REFERENCES providers(id), name TEXT NOT NULL,
-			UNIQUE (provider_id, name)) STRICT`,
-		"CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, kind_id INTEGER NOT NULL REFERENCES agent_kinds(id)) STRICT",
+		mlModelsDDL,
+		agentsDDL,
 		"CREATE TABLE IF NOT EXISTS agents_human (agent_id TEXT PRIMARY KEY REFERENCES agents(id), name TEXT NOT NULL, contact TEXT NOT NULL DEFAULT '') STRICT, WITHOUT ROWID",
-		"CREATE TABLE IF NOT EXISTS agents_ml (agent_id TEXT PRIMARY KEY REFERENCES agents(id), role_id INTEGER NOT NULL REFERENCES roles(id), model_id INTEGER NOT NULL REFERENCES ml_models(id)) STRICT, WITHOUT ROWID",
+		agentsMLDDL,
 		"CREATE TABLE IF NOT EXISTS agents_software (agent_id TEXT PRIMARY KEY REFERENCES agents(id), name TEXT NOT NULL, version TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '') STRICT, WITHOUT ROWID",
 		`CREATE TABLE IF NOT EXISTS tasks (
 			id TEXT PRIMARY KEY, namespace TEXT NOT NULL, title TEXT NOT NULL,
@@ -2161,7 +2221,7 @@ func TimeToNullInt(value *time.Time) any {
 
 // Startup preflight ----------------------------------------------------------
 
-func preflightExistingReadOnly(target openTarget, models []ptypes.ModelEntry) (bool, error) {
+func preflightExistingReadOnly(target openTarget, models []ptypes.ModelEntry, observer func(replayObservation)) (bool, error) {
 	readOnlyDSN := target.readOnlyDSN
 	if _, err := os.Stat(target.path + "-wal"); os.IsNotExist(err) {
 		readOnlyDSN, err = withSQLiteQuery(readOnlyDSN, map[string]string{"immutable": "1"}, nil)
@@ -2182,6 +2242,8 @@ func preflightExistingReadOnly(target openTarget, models []ptypes.ModelEntry) (b
 	}
 	defer conn.Close()
 	preflight := borrowConnScope(conn, projectionTargetLive)
+	preflight.replayObserver = observer
+	preflight.replayCaller = "read_only_preflight"
 	if err := requireCurrentIDFormat(preflight.ctx, conn, target.display); err != nil {
 		return false, err
 	}
@@ -2213,10 +2275,35 @@ func preflightExistingReadOnly(target openTarget, models []ptypes.ModelEntry) (b
 			if current, err := preflight.verifiedLedgerCurrent(); err == nil {
 				ledgerCurrent = current
 			}
+			if !ledgerCurrent {
+				// A current v3 ledger predates the per-table vector. Activation
+				// creates the vector tables and adopts that proof in place, so the
+				// preflight can skip the whole-store checks and the clone. If
+				// adoption fails inside activation, activation still runs the full
+				// path there.
+				if adoptable, err := preflight.adoptableVerifiedLedger(); err == nil && adoptable {
+					ledgerCurrent = true
+				}
+			}
+			if !ledgerCurrent {
+				// A stale ledger whose journal tail is unchanged and whose moved
+				// tables all have table-local coverage is verified by the same
+				// partial checks activation will repeat and persist. Running the
+				// read-only checks here keeps the preflight's clone skip; a
+				// concurrent write, a torn vector, or any journal/projection change
+				// still falls through to the whole-store path below.
+				if before, err := preflight.readVerifiedStoreIdentity(); err == nil && preflight.verifiedPrefixVersionCurrent() {
+					if _, eligible := preflight.partialLedgerEligible(before, models); eligible {
+						ledgerCurrent = true
+					}
+				}
+			}
 			// A current ledger alone does not prove the schema is one activation
 			// would accept: the isolated clone below stays the gate for a schema
 			// whose object names collide, so the clone may be skipped only for a
-			// schema that is exactly this build's object set.
+			// schema that is exactly this build's object set. The adoption branch
+			// above is the one exception: a v3 store is missing the ledger's own
+			// vector tables, and activation creates them before adopting.
 			if ledgerCurrent {
 				if pristine, err := preflight.activationSchemaIsPristine(); err != nil || !pristine {
 					ledgerCurrent = false
@@ -2228,16 +2315,21 @@ func preflightExistingReadOnly(target openTarget, models []ptypes.ModelEntry) (b
 				if err := preflight.verifyIntegrityReadOnlyLegacyCompatible(); err != nil {
 					return true, err
 				}
-				if _, err := preflight.replayProjectionsReadOnlyLegacyCompatible(); err != nil {
+				if _, err := preflight.replayProjectionsVerifiedFactContexts(true); err != nil {
 					return true, err
 				}
 			} else {
+				// A stale ledger may still carry a verified journal prefix; the
+				// read-only verification then validates only the rows above it.
+				releasePrefix := preflight.trustVerifiedPrefix()
+				defer releasePrefix()
 				if err := preflight.verifyIntegrity(); err != nil {
 					return true, err
 				}
-				if _, err := preflight.replayProjections(); err != nil {
+				if _, err := preflight.replayProjectionsVerifiedFactContexts(false); err != nil {
 					return true, err
 				}
+				releasePrefix()
 			}
 		}
 	}

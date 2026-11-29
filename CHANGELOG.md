@@ -2,7 +2,117 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.10.9 - 2026-11-20
+
+### Performance
+
+- The full-path projection replay fold is about 3x faster (5m40s to 1m47s
+  on an 11.3M-row journal). Replay statements are prepared once per
+  connection, the journal is read in one ordered scan, each operation is
+  decoded once, and decoding runs in parallel while rows are applied in
+  journal order. Internal callers no longer repeat the fact-context check
+  that `verifyIntegrity` already ran; the public `ReplayProjections` keeps it.
+
+## v0.10.8 - 2026-11-18
+
+### Performance
+
+- Full-path canonical validation now caches the verified journal prefix.
+  When the journal and context generations are unchanged, the canonical
+  operation and fact-context validation is skipped; after an append, only the
+  tail is validated. A validator-version change, a wrong boundary, or a digest
+  mismatch forces the full walk.
+
+## v0.10.7 - 2026-11-17
+
+### Performance
+
+- Canonical decode skips re-canonicalization when a scanner proves the
+  payload is already canonical, and the full-path validators decode
+  operations in a bounded worker pool. On a 4,096-operation sample the
+  decode drops from about 301 us to 35 us per operation; on a
+  100,000-operation sample the parallel walk is 9.3x faster at 16 workers.
+  The reported validation error remains the first in anchor order.
+
+## v0.10.6 - 2026-11-17
+
+### Fixed
+
+- ID format conversion now rewrites `provenance_verified_agent.agent_id`
+  with the agent identity set. A legacy migration no longer leaves the
+  verified agent proof holding retired IDs; the stale digest makes the
+  next open re-verify and re-seed the proof.
+
+## v0.10.5 - 2026-11-17
+
+### Performance
+
+- Full-path ledger validation reads the journal and both fact-context
+  relations once and indexes them, instead of issuing one journal query per
+  canonical operation and one context query per fact row. On an 18 GB store
+  this removes 2.4M per-operation lookups from
+  `validateCanonicalOperations` and `validateCanonicalFactContextSets`.
+- The verified agent-ID set is persisted beside the ledger, bound to a
+  singleton digest of the sorted agent IDs written in the same transaction.
+  Agent-registry recovery diffs the current registry against it and probes the
+  journal only for removed IDs, so an insert-only registration skips the
+  9.5M-row orphan scan (101 ms versus 770 ms warm on the same copy; the
+  previous cold figure was 3.8 s). An empty set, a missing digest row, or a
+  digest that does not match the surviving proof rows still runs the full
+  probes, and adoption seeds the set and its digest from the current
+  registry. A count would miss a same-cardinality substitution; the digest
+  catches it. The digest is not tamper-proof against a writer who rewrites
+  both the set and the digest. A count-era proof table from the development
+  branch is dropped and re-seeded, not altered.
+
+## v0.10.4 - 2026-11-15
+
+### Changed
+
+- The verified-as-of ledger now records an auxiliary per-table generation
+  vector (`provenance_table_generation`) and its verified mirror
+  (`provenance_verified_table`). The recorded generation is the sum of a
+  baseline row and one counter per covered table, so existing v3 ledgers stay
+  valid and a current one is adopted during the upgrade activation without a
+  whole-store rerun.
+- When a ledger is stale but the journal tail is unchanged, the open verifies
+  only the covered tables that moved and whose whole-store coverage is
+  table-local (agent registry, closed seeds, identity format, model registry,
+  actor claims). Journal- and projection-derived table changes still take the
+  full path. Measured on an 18 GB store: the stale case after a direct
+  `RegisterSoftwareAgent` opens in about 3.8 s instead of exceeding 30 minutes,
+  and the unchanged v3 upgrade adopts in 52 ms. The 3.8 s includes the indexed
+  orphan probes over the 9.5M-row journal that keep a deleted agent from being
+  blessed; an insert-only registration has no cheaper proof without a
+  change log. Trigger cost is 1.7 us per DML versus 1.5 us for the previous
+  single counter.
+- Trigger coverage now compares trigger bodies, not only names, so a same-name
+  no-op replacement is repaired by activation instead of silently disabling
+  change detection.
+
+### Fixed
+
+- Bounded fact pages execute one static single-kind statement per requested kind
+  and merge the per-kind heads in Go. The previous statement was assembled from a
+  runtime kind count with a UNION ALL, which the SQL architecture guard correctly
+  rejected; the per-kind form keeps the index-ordered, LIMIT-bounded scan and
+  restores `TestProductionSQLTextIsDecidableFromSource`.
+
+## v0.10.3 - 2026-11-05
+
+### Changed
+
+- Bounded fact pages emit one UNION ALL branch per requested kind instead of a
+  multi-kind `IN`. A multi-kind IN cannot produce a journal_id-ordered stream, so
+  SQLite added a temp B-tree and consumed the whole remaining journal range for
+  every page; a replay was quadratic. Each branch is now a single-kind equality
+  that stops after its own LIMIT, and the union merges at most kinds*limit rows.
+  Measured on a 1.8M-row store: 1049ms -> 7.4ms per page at the start of the
+  journal and 12.6ms -> 4.7ms at the end, with identical rows and cursor.
+  Repeated kinds are de-duplicated because `IN` did that and `UNION ALL` would
+  not.
+
+## v0.10.2 - 2026-11-05
 
 ### Added
 
@@ -15,6 +125,16 @@ All notable changes to this project will be documented in this file.
   unprovable cleanup is reported with connection retirement. No registration work
   continues after return. Borrowed connection creation remains the pool owner's
   responsibility, including whether its connector honors the setup context.
+
+### Fixed
+
+- Bounded fact pages no longer join the `journal_attributed` view. SQLite
+  materialized that view over the whole journal for every page, so a 256-row
+  page paid a full journal scan: measured at 6.25s per page on a 1.8M-row
+  journal, and a full session replay needs 1,743 pages. The page statement now
+  joins the journal row directly and computes `effective_actor_id` exactly as
+  the view does, keeping primary-key lookups and dropping the per-page
+  materialization. Measured after the change: 0.2-1.2s per page.
 
 ## v0.10.1 - 2026-10-16
 
