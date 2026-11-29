@@ -678,6 +678,12 @@ func (scope *connScope) foldPreparedOperation(in journal.OperationInput, prepare
 		}
 		return res, err
 	}
+	if options.initialAssignment != nil {
+		if checkErr := scope.checkInitialAssignment(*options.initialAssignment); checkErr != nil {
+			txErr = checkErr
+			return journal.CommittedResult{}, txErr
+		}
+	}
 	// The distinct transfer path authenticates predecessor liveness only after
 	// replay/conflict admission. Generic Apply always has a nil lease here.
 	if options.assignmentTransfer != nil {
@@ -979,7 +985,7 @@ func (scope *connScope) foldAssignmentStart(in journal.OperationInput, jid int64
 	}
 	occupant := eff.Occupant
 	if occupant.Namespace == "" {
-		occupant = in.ActorID
+		return fmt.Errorf("assignment start: assignment %q requires an explicit registered occupant; no operation was written", eff.AssignmentID)
 	}
 	slot, err := slotDBID(eff.SlotID)
 	if err != nil {

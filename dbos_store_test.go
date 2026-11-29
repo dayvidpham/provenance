@@ -286,6 +286,8 @@ func TestBorrowed_PostShutdown_SessionGated(t *testing.T) {
 
 	_, transferErr := sess.TransferAssignment(provenance.AssignmentTransferRequest{})
 	mustGate("TransferAssignment", transferErr)
+	_, assignmentErr := sess.StartAssignment(provenance.Effect{}, nil)
+	mustGate("StartAssignment", assignmentErr)
 
 	assertEverySessionVerbIsGated(t, sess, gated)
 

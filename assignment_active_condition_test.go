@@ -136,16 +136,6 @@ func TestAssignmentActiveApplyExactEpisodeAndReplay(t *testing.T) {
 			if err != nil {
 				t.Fatalf("commit legacy fact conditions: %v", err)
 			}
-			// An alternate axis-equivalent episode keeps the parent's task reachability
-			// alive. Only the original exact action must control the new submission.
-			_, err = tr.Journal().Apply(provenance.OperationInput{
-				OperationID: "alternate", ActorID: actor, AuthorityJournalID: &root.AssignmentRow.JournalID,
-				CommandDigest: []byte("alternate"),
-				Effects:       []provenance.Effect{{Sort: provenance.EffectAssignmentStart, AssignmentID: "alternate-action", TaskID: action.TaskID, SlotID: provenance.SlotOwnerResponsibility, Occupant: actor, Parent: root.AssignmentID}},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
 			active, err := tr.Journal().AuthorityGovernsTaskAt(assertion.AuthorityJournalID, action.TaskID, provenance.JournalID(1<<63-1))
 			if err != nil || !active {
 				t.Fatalf("real preflight failed: active=%v err=%v", active, err)
@@ -154,15 +144,23 @@ func TestAssignmentActiveApplyExactEpisodeAndReplay(t *testing.T) {
 			if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&path); err != nil {
 				t.Fatal(err)
 			}
-			// A separate pool commits the revocation after the original reader's
-			// preflight. Completion, not a sleep, orders the later guarded Apply.
+			// A separate pool transfers the assignment after the reader's preflight.
+			// The successor keeps the parent's governance, but the exact episode
+			// asserted by the original reader is no longer active.
 			writer, err := provenance.OpenSQLite(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			endConditionAssignment(t, writer, actor, root.AssignmentRow.JournalID, action.AssignmentID, "revoke-after-preflight")
+			_, transferErr := writer.As(actor, action.AssignmentRow.JournalID).TransferAssignment(provenance.AssignmentTransferRequest{
+				TaskID: action.TaskID, SlotID: provenance.SlotOwnerResponsibility,
+				PreviousAssignmentID: action.AssignmentID, NextAssignmentID: "alternate-action",
+				NextOccupant: actor, Parent: root.AssignmentID,
+			}, provenance.WithOperationID("transfer-after-preflight"))
 			if err := writer.Close(); err != nil {
 				t.Fatal(err)
+			}
+			if transferErr != nil {
+				t.Fatal(transferErr)
 			}
 			parentActive, err := tr.Journal().AuthorityGovernsTaskAt(root.AssignmentRow.JournalID, action.TaskID, provenance.JournalID(1<<63-1))
 			if err != nil || !parentActive {
@@ -318,6 +316,7 @@ func TestAssignmentActiveTransferredEpisodeCannotBeReplaced(t *testing.T) {
 	_, err = tr.As(actor, action.AssignmentRow.JournalID).TransferAssignment(provenance.AssignmentTransferRequest{
 		TaskID: action.TaskID, SlotID: provenance.SlotOwnerResponsibility,
 		PreviousAssignmentID: action.AssignmentID, NextAssignmentID: "successor", NextOccupant: actor,
+		Parent: root.AssignmentID,
 	}, provenance.WithOperationID("transfer-exact-action"))
 	if err != nil {
 		t.Fatal(err)

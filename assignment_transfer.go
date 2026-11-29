@@ -14,6 +14,8 @@ type AssignmentTransferRequest struct {
 	PreviousAssignmentID AssignmentID
 	NextAssignmentID     AssignmentID
 	NextOccupant         ActorID
+	// Parent must equal the predecessor's parent citation, or be empty if it has none.
+	Parent AssignmentID
 }
 
 // AssignmentTransferResult is the semantic result of TransferAssignment. It
@@ -58,14 +60,18 @@ func (s *Session) TransferAssignment(request AssignmentTransferRequest, opts ...
 // resolveAssignmentTransfer is shared by the direct and DBOS entry points so
 // both bind the same semantic request to the operation identity.
 func (s *Session) resolveAssignmentTransfer(request AssignmentTransferRequest, opts []ApplyOption) applyConfig {
-	return s.resolve(opts,
+	args := []string{
 		"assignment-transfer",
 		request.TaskID.String(),
 		string(request.SlotID),
 		string(request.PreviousAssignmentID),
 		string(request.NextAssignmentID),
 		request.NextOccupant.String(),
-	)
+	}
+	if request.Parent != "" {
+		args = append(args, string(request.Parent))
+	}
+	return s.resolve(opts, args...)
 }
 
 func assignmentTransferEffects(request AssignmentTransferRequest) []Effect {
@@ -83,6 +89,7 @@ func assignmentTransferEffects(request AssignmentTransferRequest) []Effect {
 			SlotID:       request.SlotID,
 			Occupant:     request.NextOccupant,
 			Predecessor:  request.PreviousAssignmentID,
+			Parent:       request.Parent,
 		},
 	}
 }

@@ -23,6 +23,7 @@ func (scope *connScope) exactReplayFactContextsVerified() bool {
 	}
 	for _, check := range []func() (bool, error){
 		scope.activationSchemaObjectsCurrent,
+		scope.checkAssignmentFence,
 		scope.activationIDFormatCurrent,
 		scope.activationOperationsSchemaCurrent,
 		scope.activationFactContextSchemaCurrent,

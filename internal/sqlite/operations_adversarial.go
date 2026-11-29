@@ -22,6 +22,9 @@ func (db *DB) AdversarialRemoveJournalOperationFK() (err error) {
 	}
 	defer func() { err = restoreFK(err) }()
 	if err = runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		if err := scope.removeAssignmentFenceForHistoricalFixture(); err != nil {
+			return err
+		}
 		if _, err := scope.conn.ExecContext(scope.ctx, "DROP VIEW IF EXISTS journal_attributed"); err != nil {
 			return fmt.Errorf("remove journal operation FK fixture: drop view: %w", err)
 		}
@@ -57,6 +60,9 @@ func (db *DB) AdversarialInstallV1OperationConstraint() (err error) {
 	}
 	defer func() { err = restoreFK(err) }()
 	err = runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		if err := scope.removeAssignmentFenceForHistoricalFixture(); err != nil {
+			return err
+		}
 		for _, ddl := range []string{"DROP TRIGGER IF EXISTS journal_operations_canonical_insert", "DROP TRIGGER IF EXISTS journal_operations_canonical_update", "CREATE TABLE journal_operations_v1 (journal_id INTEGER PRIMARY KEY REFERENCES journal(journal_id),operation_id TEXT NOT NULL UNIQUE,authority_journal_id INTEGER REFERENCES journal_authorities(journal_id),command_digest BLOB NOT NULL,mutation_digest BLOB NOT NULL,mutation_encoding_version TEXT,canonical_mutation BLOB,CHECK ((mutation_encoding_version IS NULL AND canonical_mutation IS NULL) OR (mutation_encoding_version='provenance.mutation.v1' AND length(canonical_mutation)>0))) STRICT"} {
 			if _, err := scope.conn.ExecContext(scope.ctx, ddl); err != nil {
 				return fmt.Errorf("install V1 operation constraint fixture: %w", err)
@@ -74,6 +80,28 @@ func (db *DB) AdversarialInstallV1OperationConstraint() (err error) {
 	})
 	if err != nil {
 		return err
+	}
+	return nil
+}
+
+// Historical schemas predate the fence. Remove it in the same transaction as
+// the downgrade, before SQLite validates triggers during the table rebuild.
+func (scope *connScope) removeAssignmentFenceForHistoricalFixture() error {
+	present, err := scope.checkAssignmentFence()
+	if err != nil {
+		return fmt.Errorf("validate assignment fence before historical fixture downgrade: %w", err)
+	}
+	if !present {
+		return nil
+	}
+	for _, ddl := range []string{
+		"DROP TRIGGER journal_assignment_start_fence",
+		"DROP TABLE journal_assignment_baseline_permits",
+		"DROP TABLE journal_assignment_fence",
+	} {
+		if _, err := scope.conn.ExecContext(scope.ctx, ddl); err != nil {
+			return fmt.Errorf("remove assignment fence for historical fixture: %w", err)
+		}
 	}
 	return nil
 }

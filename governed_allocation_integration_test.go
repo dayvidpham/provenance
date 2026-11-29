@@ -157,6 +157,15 @@ func TestGovernedAllocationRejectsBeforeWriting(t *testing.T) {
 			kind: provenance.GovernedAllocationValidation,
 		},
 		{
+			name: "missing occupant",
+			request: func() provenance.GovernedAllocationRequest {
+				r := governedRequest("missing-occupant", actor, root.AssignmentID, 1)
+				r.Children[0].Occupant = provenance.ActorID{}
+				return r
+			}(),
+			kind: provenance.GovernedAllocationValidation,
+		},
+		{
 			name: "existing task collision",
 			request: func() provenance.GovernedAllocationRequest {
 				r := governedRequest("task-collision", actor, root.AssignmentID, 1)
@@ -173,6 +182,7 @@ func TestGovernedAllocationRejectsBeforeWriting(t *testing.T) {
 			if got := taskCount(t, tr); got != before {
 				t.Fatalf("rejected request wrote tasks: before=%d after=%d", before, got)
 			}
+			assertGovernedOperationAbsent(t, tr, test.request.OperationID)
 		})
 	}
 }

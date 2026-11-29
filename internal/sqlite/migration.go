@@ -40,6 +40,8 @@ var recognizedJournalSpineTables = map[string]struct{}{
 	"journal_evidence":                         {},
 	"journal_evidence_contexts":                {},
 	"journal_activity_creations":               {},
+	"journal_assignment_fence":                 {},
+	"journal_assignment_baseline_permits":      {},
 }
 
 // PreflightSchema validates the journal shape on one pinned read transaction.
@@ -246,6 +248,11 @@ func (scope *connScope) anchorLegacyBaselines(in journal.MigrationInput, ordered
 	// fail instantly with SQLITE_BUSY, bypassing busy_timeout, and roll back every
 	// baseline in the all-or-nothing batch.
 	err = runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		if present, err := scope.checkAssignmentFence(); err != nil {
+			return err
+		} else if !present {
+			return fmt.Errorf("MigrateLegacyBaseline: assignment fence is absent; reopen the store to activate the supported schema before migration")
+		}
 		for i, legacy := range ordered {
 			op := baselineOperation(in, legacy, resolved[i])
 			if err := validateApplyInput(op); err != nil {
@@ -254,9 +261,23 @@ func (scope *connScope) anchorLegacyBaselines(in journal.MigrationInput, ordered
 			if err := assertHonestBaselineTimestamps(legacy, op); err != nil {
 				return err
 			}
+			permit, err := scope.permitClosedLegacyBaseline(legacy, resolved[i], op)
+			if err != nil {
+				return err
+			}
 			folded, err := scope.foldOperation(op, nil)
 			if err != nil {
 				return fmt.Errorf("MigrateLegacyBaseline: baseline for task %s: %w", legacy.ID.String(), err)
+			}
+			if permit {
+				result, err := scope.conn.ExecContext(scope.ctx, `DELETE FROM journal_assignment_baseline_permits WHERE operation_id=?1 AND task_id=?2 AND assignment_id=?3`, string(op.OperationID), legacy.ID.String(), string(journal.MigrationBaselineAssignmentID(legacy.ID)))
+				if err != nil {
+					return fmt.Errorf("MigrateLegacyBaseline: remove baseline permit: %w", err)
+				}
+				removed, err := result.RowsAffected()
+				if err != nil || removed != 1 {
+					return fmt.Errorf("MigrateLegacyBaseline: baseline permit was not removed exactly once; rolling back migration: %v", err)
+				}
 			}
 			if folded.ShortCircuited {
 				result.ShortCircuited++
@@ -275,6 +296,36 @@ func (scope *connScope) anchorLegacyBaselines(in journal.MigrationInput, ordered
 		return journal.MigrationResult{}, err
 	}
 	return result, nil
+}
+
+// permitClosedLegacyBaseline admits only an unanchored, stored closed task;
+// committed operations are left to the ordinary exact-replay/conflict path.
+func (scope *connScope) permitClosedLegacyBaseline(legacy journal.LegacyTaskRow, owner *journal.ActorID, op journal.OperationInput) (bool, error) {
+	if owner == nil || legacy.Status != journal.TaskStatusClosed {
+		return false, nil
+	}
+	_, found, err := scope.lookupOperation(op.OperationID)
+	if err != nil {
+		return false, err
+	}
+	if found {
+		return false, nil
+	}
+	var status int
+	var watermark sql.NullInt64
+	var events int
+	err = scope.conn.QueryRowContext(scope.ctx, `SELECT status_id,last_journal_id,(SELECT COUNT(*) FROM journal_task_events WHERE task_id=?1) FROM tasks WHERE id=?1`, legacy.ID.String()).Scan(&status, &watermark, &events)
+	if err != nil {
+		return false, fmt.Errorf("MigrateLegacyBaseline: inspect closed legacy task %q: %w", legacy.ID.String(), err)
+	}
+	if status != int(journal.TaskStatusClosed) || watermark.Valid || events != 0 {
+		return false, fmt.Errorf("MigrateLegacyBaseline: task %q is not an unanchored closed legacy task; no baseline permit issued — verify the stored task and journal before retrying", legacy.ID.String())
+	}
+	_, err = scope.conn.ExecContext(scope.ctx, `INSERT INTO journal_assignment_baseline_permits(operation_id,task_id,assignment_id) VALUES (?1,?2,?3)`, string(op.OperationID), legacy.ID.String(), string(journal.MigrationBaselineAssignmentID(legacy.ID)))
+	if err != nil {
+		return false, fmt.Errorf("MigrateLegacyBaseline: issue exact baseline permit for %q: %w", legacy.ID.String(), err)
+	}
+	return true, nil
 }
 
 func baselineOperation(in journal.MigrationInput, legacy journal.LegacyTaskRow, owner *journal.ActorID) journal.OperationInput {
