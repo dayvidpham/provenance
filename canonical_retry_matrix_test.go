@@ -43,10 +43,14 @@ func buildRetryMatrixFixture(t *testing.T) (Tracker, retryMatrixFixture) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	parentTask, err := tr.As(actor.ID, boot).Create("retry", "parent", "parent", TaskTypeTask, PriorityMedium, PhaseUnscoped, WithOperationID("retry-matrix-parent"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tr.Journal().Apply(OperationInput{OperationID: "retry-matrix-assignment-evidence", ActorID: actor.ID, AuthorityJournalID: &boot, CommandDigest: []byte("setup"), Effects: []Effect{
-		{Sort: EffectAssignmentStart, TaskID: target.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility, Occupant: actor.ID},
+		{Sort: EffectAssignmentStart, TaskID: parentTask.ID, AssignmentID: "parent", SlotID: SlotOwnerResponsibility, Occupant: actor.ID},
+		{Sort: EffectAssignmentStart, TaskID: target.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility, Occupant: actor.ID, Parent: "parent"},
 		{Sort: EffectAssignmentEnd, TaskID: target.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility},
-		{Sort: EffectAssignmentStart, TaskID: target.ID, AssignmentID: "parent", SlotID: SlotOwnerResponsibility, Occupant: actor.ID},
 	}}); err != nil {
 		t.Fatalf("assignment evidence setup: %v", err)
 	}

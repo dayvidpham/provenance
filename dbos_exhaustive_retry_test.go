@@ -280,6 +280,7 @@ var auditedDurableTables = []string{
 	"edge_kinds", "edges", "event_dispatch_kv", "fixed_actor_manifest_entries", "journal", "journal_authorities",
 	"governed_allocation_genesis", "governed_allocation_operations", "governed_composed_supplement_owners", "governed_operation_effect_rows",
 	"journal_authority_assignment_episodes", "journal_authority_assignment_transitions", "journal_authority_bootstraps",
+	"journal_assignment_baseline_permits", "journal_assignment_fence",
 	"journal_activity_creations", "journal_decision_contexts", "journal_decisions", "journal_evidence", "journal_evidence_contexts", "journal_kinds", "journal_operation_result_slots", "journal_operations",
 	"journal_task_event_contexts", "journal_task_events", "labels", "ml_models", "notifications", "operation_outputs", "phases",
 	// Persistent ID-format metadata is part of the zero-write snapshot, not an excluded runtime table.
@@ -347,10 +348,14 @@ func TestDBOSCompletedRetryEveryCanonicalOperandHasZeroCallbackAndWrites(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	parentTask, err := tracker.As(actor.ID, authority).Create("retry", "parent", "parent", TaskTypeTask, PriorityMedium, PhaseUnscoped, WithOperationID("dbos-exhaustive-parent"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tracker.Journal().Apply(OperationInput{OperationID: "dbos-exhaustive-assignment-evidence", ActorID: actor.ID, AuthorityJournalID: &authority, CommandDigest: []byte("setup"), Effects: []Effect{
-		{Sort: EffectAssignmentStart, TaskID: target.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility, Occupant: actor.ID},
+		{Sort: EffectAssignmentStart, TaskID: parentTask.ID, AssignmentID: "parent", SlotID: SlotOwnerResponsibility, Occupant: actor.ID},
+		{Sort: EffectAssignmentStart, TaskID: target.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility, Occupant: actor.ID, Parent: "parent"},
 		{Sort: EffectAssignmentEnd, TaskID: target.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility},
-		{Sort: EffectAssignmentStart, TaskID: target.ID, AssignmentID: "parent", SlotID: SlotOwnerResponsibility, Occupant: actor.ID},
 	}}); err != nil {
 		t.Fatal(err)
 	}
