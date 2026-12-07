@@ -6,12 +6,8 @@ import (
 	"fmt"
 )
 
-// assignmentFenceDDL enforces the start rules even for a connection opened
-// by a previous writer. Only the legacy baseline transaction issues permits.
-var assignmentFenceDDL = []string{
-	`CREATE TABLE journal_assignment_fence (version INTEGER NOT NULL CHECK(version=1), historical_watermark INTEGER NOT NULL CHECK(historical_watermark>=0)) STRICT`,
-	`CREATE TABLE journal_assignment_baseline_permits (operation_id TEXT NOT NULL, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, PRIMARY KEY(operation_id, task_id, assignment_id)) STRICT, WITHOUT ROWID`,
-	`CREATE TRIGGER journal_assignment_start_fence BEFORE INSERT ON journal_authority_assignment_transitions
+// This constant also supplies the trigger restored inside the locked tasks rebuild.
+const assignmentStartFenceDDL = `CREATE TRIGGER journal_assignment_start_fence BEFORE INSERT ON journal_authority_assignment_transitions
 	WHEN NEW.transition_id = 0
 	BEGIN
 	  SELECT RAISE(ABORT, 'assignment fence: duplicate active owner') WHERE EXISTS (
@@ -38,7 +34,14 @@ var assignmentFenceDDL = []string{
 	      AND (NOT EXISTS (SELECT 1 FROM journal_authority_assignment_transitions started WHERE started.assignment_id=candidate.parent_assignment_id AND started.transition_id=0)
 	        OR EXISTS (SELECT 1 FROM journal_authority_assignment_transitions ended WHERE ended.assignment_id=candidate.parent_assignment_id AND ended.transition_id=1))
 	  );
-	END`,
+	END`
+
+// assignmentFenceDDL enforces the start rules even for a connection opened
+// by a previous writer. Only the legacy baseline transaction issues permits.
+var assignmentFenceDDL = []string{
+	`CREATE TABLE journal_assignment_fence (version INTEGER NOT NULL CHECK(version=1), historical_watermark INTEGER NOT NULL CHECK(historical_watermark>=0)) STRICT`,
+	`CREATE TABLE journal_assignment_baseline_permits (operation_id TEXT NOT NULL, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, PRIMARY KEY(operation_id, task_id, assignment_id)) STRICT, WITHOUT ROWID`,
+	assignmentStartFenceDDL,
 }
 
 func (scope *connScope) installAssignmentFence() error {

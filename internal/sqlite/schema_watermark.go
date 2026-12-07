@@ -114,7 +114,7 @@ func (scope *connScope) rebuildTasksWatermark(shape tasksWatermarkShape) (err er
 		if _, err := scope.conn.ExecContext(scope.ctx, "ALTER TABLE tasks_watermark_rebuild RENAME TO tasks"); err != nil {
 			return fmt.Errorf("rebuildTasksWatermark: rename rebuilt table: %w", err)
 		}
-		if _, err := scope.conn.ExecContext(scope.ctx, assignmentFenceDDL[2]); err != nil {
+		if _, err := scope.conn.ExecContext(scope.ctx, assignmentStartFenceDDL); err != nil {
 			return fmt.Errorf("rebuildTasksWatermark: restore assignment fence: %w", err)
 		}
 		if present, err := scope.checkAssignmentFence(); err != nil || !present {
