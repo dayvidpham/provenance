@@ -118,6 +118,13 @@ func (db *DB) ApplyBatchContext(ctx context.Context, inputs []journal.OperationI
 	outcomes := notRecordedBatchRecords(len(inputs))
 	failIndex := -1
 	transactionErr := runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		present, err := scope.checkAssignmentFence()
+		if err != nil {
+			return err
+		}
+		if !present {
+			return fmt.Errorf("ApplyBatch: assignment fence is missing before replay or write; nothing was committed; restore a consistent backup")
+		}
 		// The sanctioned-write induction shares this one transaction: the
 		// pre-check runs before the first fold over the pre-write snapshot, and
 		// the ledger advance runs after the last fold and the once-per-batch

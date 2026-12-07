@@ -98,12 +98,36 @@ func (scope *connScope) removeAssignmentFenceForHistoricalFixture() error {
 		"DROP TRIGGER journal_assignment_start_fence",
 		"DROP TABLE journal_assignment_baseline_permits",
 		"DROP TABLE journal_assignment_fence",
+		"DROP TABLE IF EXISTS provenance_assignment_fence_installed",
 	} {
 		if _, err := scope.conn.ExecContext(scope.ctx, ddl); err != nil {
 			return fmt.Errorf("remove assignment fence for historical fixture: %w", err)
 		}
 	}
 	return nil
+}
+
+// AdversarialApplyPreFence constructs historical test data only on a schema
+// without either the fence or its installation marker. It cannot bypass an
+// installed fence and is not part of the public journal surface.
+func (db *DB) AdversarialApplyPreFence(in journal.OperationInput) (result journal.CommittedResult, err error) {
+	scope, err := db.bindScope(context.Background(), projectionTargetLive)
+	if err != nil {
+		return result, err
+	}
+	defer scope.release()
+	err = runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		present, err := scope.checkAssignmentFence()
+		if err != nil {
+			return err
+		}
+		if present {
+			return fmt.Errorf("historical fixture requires a pre-fence schema")
+		}
+		result, err = scope.foldOperation(in, nil)
+		return err
+	})
+	return result, err
 }
 
 // operations_adversarial.go holds narrow write seams that deliberately leave the

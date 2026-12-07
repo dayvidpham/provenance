@@ -188,7 +188,7 @@ func TestVerifiedLedgerCoveredTablesMatchActivationObjects(t *testing.T) {
 	want := make([]string, 0, len(expectedActivationObjects))
 	for _, object := range expectedActivationObjects {
 		// Fence state is checked directly on every open, not by the v3 ledger.
-		if object.name == "journal_assignment_fence" || object.name == "journal_assignment_baseline_permits" {
+		if object.name == "provenance_assignment_fence_installed" || object.name == "journal_assignment_fence" || object.name == "journal_assignment_baseline_permits" {
 			continue
 		}
 		if object.kind != "table" || object.name == storeGenerationTable || object.name == verifiedStoreTable {

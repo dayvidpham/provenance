@@ -36,6 +36,7 @@ type activationSchemaObject struct {
 // data, their complete definitions, singleton and empty permit table are
 // checked on every open by checkAssignmentFence before ledger trust is used.
 var expectedActivationObjects = []activationSchemaObject{
+	{"table", "provenance_assignment_fence_installed"},
 	// ensureSchema reference and domain relations.
 	{"table", "statuses"},
 	{"table", "priorities"},

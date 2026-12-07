@@ -1,11 +1,13 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,104 @@ import (
 	"github.com/dayvidpham/provenance/pkg/ptypes"
 	"github.com/google/uuid"
 )
+
+func TestAssignmentFenceMissingAfterActivationRefusesOpenWithoutWrites(t *testing.T) {
+	for _, borrowed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "file", true: "borrowed"}[borrowed], func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.db")
+			store, err := Open(path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope, err := store.bindScope(context.Background(), projectionTargetLive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := scope.verifiedLedgerCurrent()
+			scope.release()
+			if err != nil || !current {
+				t.Fatalf("fixture requires a current verified ledger: current=%v err=%v", current, err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := sql.Open(sqliteDriverName, "file:"+path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.Exec(`DROP TRIGGER journal_assignment_start_fence; DROP TABLE journal_assignment_baseline_permits; DROP TABLE journal_assignment_fence; PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := raw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if borrowed {
+				raw, err = sql.Open(sqliteDriverName, "file:"+path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store, err = OpenBorrowed(raw, nil)
+				if store != nil {
+					_ = store.Close()
+				}
+				_ = raw.Close()
+			} else {
+				store, err = Open(path, nil)
+				if store != nil {
+					_ = store.Close()
+				}
+			}
+			if err == nil || !strings.Contains(err.Error(), "fence") {
+				t.Fatalf("open error = %v; want missing fence refusal", err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatal("refused open changed database bytes")
+			}
+		})
+	}
+}
+
+func TestAssignmentFenceTamperRefusesNewWriteAndReplay(t *testing.T) {
+	for _, tc := range []struct{ name, mutation string }{
+		{"missing", `DROP TRIGGER journal_assignment_start_fence`},
+		{"altered", `DROP TRIGGER journal_assignment_start_fence; CREATE TRIGGER journal_assignment_start_fence BEFORE INSERT ON journal_authority_assignment_transitions BEGIN SELECT 1; END`},
+		{"permit", `INSERT INTO journal_assignment_baseline_permits VALUES ('op','task','assignment')`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openPoolFileDB(t)
+			actor := registerSoftwareActor(t, db, "fence-write")
+			input := journal.OperationInput{OperationID: "fence-replay", ActorID: actor, CommandDigest: []byte("genesis"), Effects: []journal.Effect{{Sort: journal.EffectBootstrapAuthority, BootstrapLabel: "root", ResultSlot: "authority"}}}
+			if _, err := db.Apply(input); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.db.Exec(tc.mutation); err != nil {
+				t.Fatal(err)
+			}
+			before := snapshotAllDurableTables(t, db)
+			fresh := input
+			fresh.OperationID = "fence-new"
+			for _, operation := range []journal.OperationInput{input, fresh} {
+				if _, err := db.Apply(operation); err == nil || !strings.Contains(err.Error(), "fence") {
+					t.Fatalf("Apply(%s) error=%v; want fence refusal", operation.OperationID, err)
+				}
+				if _, err := db.ApplyBatch([]journal.OperationInput{operation}); err == nil || !strings.Contains(err.Error(), "fence") {
+					t.Fatalf("ApplyBatch(%s) error=%v; want fence refusal", operation.OperationID, err)
+				}
+				if after := snapshotAllDurableTables(t, db); !reflect.DeepEqual(before, after) {
+					t.Fatalf("Apply(%s) changed durable rows", operation.OperationID)
+				}
+			}
+		})
+	}
+}
 
 func TestAssignmentFenceOldBinaryFreshOpen(t *testing.T) {
 	binary := os.Getenv("PROVENANCE_OLD_OPEN_BINARY")
@@ -137,7 +237,7 @@ func TestAssignmentFenceRejectsPreopenedSQLiteWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(context.Background(), `DROP TRIGGER journal_assignment_start_fence; DROP TABLE journal_assignment_baseline_permits; DROP TABLE journal_assignment_fence`); err != nil {
+	if _, err := conn.ExecContext(context.Background(), `DROP TRIGGER journal_assignment_start_fence; DROP TABLE journal_assignment_baseline_permits; DROP TABLE journal_assignment_fence; DROP TABLE provenance_assignment_fence_installed`); err != nil {
 		t.Fatal(err)
 	}
 	store, err = Open(path, nil)
@@ -166,7 +266,8 @@ func TestAssignmentFenceActivationAndTamper(t *testing.T) {
 		wantError bool
 	}{
 		{"reopen", "", false},
-		{"old-store", `DROP TRIGGER journal_assignment_start_fence; DROP TABLE journal_assignment_baseline_permits; DROP TABLE journal_assignment_fence`, false},
+		{"old-store", `DROP TRIGGER journal_assignment_start_fence; DROP TABLE journal_assignment_baseline_permits; DROP TABLE journal_assignment_fence; DROP TABLE provenance_assignment_fence_installed`, false},
+		{"all-fence-objects-removed", `DROP TRIGGER journal_assignment_start_fence; DROP TABLE journal_assignment_baseline_permits; DROP TABLE journal_assignment_fence`, true},
 		{"missing-trigger", `DROP TRIGGER journal_assignment_start_fence`, true},
 		{"altered-trigger", `DROP TRIGGER journal_assignment_start_fence; CREATE TRIGGER journal_assignment_start_fence BEFORE INSERT ON journal_authority_assignment_transitions BEGIN SELECT 1; END`, true},
 		{"leftover-permit", `INSERT INTO journal_assignment_baseline_permits VALUES ('op','task','assignment')`, true},

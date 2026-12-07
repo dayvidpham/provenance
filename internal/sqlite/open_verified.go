@@ -531,7 +531,7 @@ func verifiedShapeID() string {
 			// Fence state and exact DDL are checked on every open by
 			// checkAssignmentFence, independently of the verified ledger.
 			// Keep these post-v3 objects out of the released v3 shape.
-			if object.name == "journal_assignment_fence" || object.name == "journal_assignment_baseline_permits" || object.name == "journal_assignment_start_fence" {
+			if object.name == "provenance_assignment_fence_installed" || object.name == "journal_assignment_fence" || object.name == "journal_assignment_baseline_permits" || object.name == "journal_assignment_start_fence" {
 				continue
 			}
 			fmt.Fprintf(&b, "\n%s\x00%s", object.kind, object.name)

@@ -1,8 +1,6 @@
 package sqlite
 
 import (
-	"database/sql"
-	"errors"
 	"fmt"
 )
 
@@ -44,6 +42,10 @@ var assignmentFenceDDL = []string{
 	assignmentStartFenceDDL,
 }
 
+// This independent empty table records installation without changing the
+// released v3 verified-ledger shape or commandeering a borrowed DB's PRAGMAs.
+const assignmentFenceMarkerDDL = `CREATE TABLE provenance_assignment_fence_installed (singleton INTEGER PRIMARY KEY CHECK(singleton=1)) STRICT`
+
 func (scope *connScope) installAssignmentFence() error {
 	var watermark int64
 	if err := scope.conn.QueryRowContext(scope.ctx, `SELECT COALESCE(MAX(journal_id),0) FROM journal`).Scan(&watermark); err != nil {
@@ -57,6 +59,9 @@ func (scope *connScope) installAssignmentFence() error {
 	if _, err := scope.conn.ExecContext(scope.ctx, `INSERT INTO journal_assignment_fence VALUES (1, ?1)`, watermark); err != nil {
 		return fmt.Errorf("record assignment fence watermark: %w", err)
 	}
+	if _, err := scope.conn.ExecContext(scope.ctx, assignmentFenceMarkerDDL); err != nil {
+		return fmt.Errorf("record assignment fence installation: %w", err)
+	}
 	return nil
 }
 
@@ -64,19 +69,29 @@ func (scope *connScope) installAssignmentFence() error {
 // A caller holding the writer transaction may install only the former.
 func (scope *connScope) checkAssignmentFence() (bool, error) {
 	names := []string{"journal_assignment_fence", "journal_assignment_baseline_permits", "journal_assignment_start_fence"}
-	definitions := make([]string, len(names))
+	var marker, fence, permitsDDL, trigger string
+	err := scope.conn.QueryRowContext(scope.ctx, `SELECT
+		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='provenance_assignment_fence_installed'),''),
+		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_fence'),''),
+		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_baseline_permits'),''),
+		COALESCE((SELECT sql FROM sqlite_master WHERE type='trigger' AND name='journal_assignment_start_fence'),'')`).Scan(&marker, &fence, &permitsDDL, &trigger)
+	if err != nil {
+		return false, fmt.Errorf("inspect assignment fence installation marker: %w", err)
+	}
+	if marker != "" && marker != assignmentFenceMarkerDDL {
+		return false, fmt.Errorf("assignment fence installation marker is altered; refusing store — restore a consistent backup")
+	}
+	definitions := []string{fence, permitsDDL, trigger}
 	present := 0
-	for i, name := range names {
-		err := scope.conn.QueryRowContext(scope.ctx, `SELECT sql FROM sqlite_master WHERE name=?1 AND type=?2`, name, []string{"table", "table", "trigger"}[i]).Scan(&definitions[i])
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
+	for _, definition := range definitions {
+		if definition != "" {
+			present++
 		}
-		if err != nil {
-			return false, fmt.Errorf("inspect assignment fence %q: %w", name, err)
-		}
-		present++
 	}
 	if present == 0 {
+		if marker != "" {
+			return false, fmt.Errorf("assignment fence was installed but all its objects are missing; refusing store without repair — restore a consistent backup")
+		}
 		return false, nil
 	}
 	for i := range names {
@@ -85,7 +100,7 @@ func (scope *connScope) checkAssignmentFence() (bool, error) {
 		}
 	}
 	var count, version, watermark, maximum, permits int64
-	err := scope.conn.QueryRowContext(scope.ctx, `SELECT COUNT(*), COALESCE(MAX(version),0), COALESCE(MAX(historical_watermark),0), (SELECT COALESCE(MAX(journal_id),0) FROM journal), (SELECT COUNT(*) FROM journal_assignment_baseline_permits) FROM journal_assignment_fence`).Scan(&count, &version, &watermark, &maximum, &permits)
+	err = scope.conn.QueryRowContext(scope.ctx, `SELECT COUNT(*), COALESCE(MAX(version),0), COALESCE(MAX(historical_watermark),0), (SELECT COALESCE(MAX(journal_id),0) FROM journal), (SELECT COUNT(*) FROM journal_assignment_baseline_permits) FROM journal_assignment_fence`).Scan(&count, &version, &watermark, &maximum, &permits)
 	if err != nil {
 		return false, fmt.Errorf("inspect assignment fence state: %w", err)
 	}
@@ -98,6 +113,15 @@ func (scope *connScope) checkAssignmentFence() (bool, error) {
 func (scope *connScope) ensureAssignmentFence() error {
 	present, err := scope.checkAssignmentFence()
 	if err != nil || present {
+		if err == nil && present {
+			var marker int
+			if err := scope.conn.QueryRowContext(scope.ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='provenance_assignment_fence_installed'`).Scan(&marker); err != nil {
+				return err
+			}
+			if marker == 0 {
+				_, err = scope.conn.ExecContext(scope.ctx, assignmentFenceMarkerDDL)
+			}
+		}
 		return err
 	}
 	return scope.installAssignmentFence()

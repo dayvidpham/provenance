@@ -20,7 +20,7 @@ func TestHistoricalFixtureDowngradeChecksFence(t *testing.T) {
 		wantError      bool
 	}{
 		{"valid", "", false},
-		{"absent", `DROP TRIGGER journal_assignment_start_fence; DROP TABLE journal_assignment_baseline_permits; DROP TABLE journal_assignment_fence`, false},
+		{"absent", `DROP TRIGGER journal_assignment_start_fence; DROP TABLE journal_assignment_baseline_permits; DROP TABLE journal_assignment_fence; DROP TABLE provenance_assignment_fence_installed`, false},
 		{"missing", `DROP TRIGGER journal_assignment_start_fence`, true},
 		{"altered", `DROP TRIGGER journal_assignment_start_fence; CREATE TRIGGER journal_assignment_start_fence BEFORE INSERT ON journal_authority_assignment_transitions BEGIN SELECT 1; END`, true},
 		{"permit", `INSERT INTO journal_assignment_baseline_permits VALUES ('op','task','assignment')`, true},
@@ -98,7 +98,7 @@ func TestHistoricalOverlappingAssignmentsSurviveActivation(t *testing.T) {
 		return journal.OperationInput{OperationID: journal.OperationID("overlap-" + id), ActorID: actor, AuthorityJournalID: &authority, CommandDigest: []byte(id), RecordedAt: time.Now().UnixNano(), Effects: []journal.Effect{{Sort: journal.EffectAssignmentStart, TaskID: task, AssignmentID: journal.AssignmentID(id), SlotID: journal.SlotOwnerResponsibility, Occupant: actor}}}
 	}
 	for _, id := range []string{"first", "second"} {
-		if _, err := db.Apply(start(id)); err != nil {
+		if _, err := db.AdversarialApplyPreFence(start(id)); err != nil {
 			t.Fatalf("create pre-fence %s: %v", id, err)
 		}
 	}
