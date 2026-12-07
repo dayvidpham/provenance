@@ -323,9 +323,9 @@ func TestDBOSCompletedRetryUsesOneValidBaselineAndOneFieldChangePerFamily(t *tes
 		t.Fatal(err)
 	}
 	if _, err := env.tracker.Journal().Apply(familyOperation(env, "assignment-setup",
-		Effect{Sort: EffectAssignmentStart, TaskID: assignmentTask.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility, Occupant: env.actor},
-		Effect{Sort: EffectAssignmentEnd, TaskID: assignmentTask.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility},
 		Effect{Sort: EffectAssignmentStart, TaskID: target.ID, AssignmentID: "parent", SlotID: SlotOwnerResponsibility, Occupant: env.actor},
+		Effect{Sort: EffectAssignmentStart, TaskID: assignmentTask.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility, Occupant: env.actor, Parent: "parent"},
+		Effect{Sort: EffectAssignmentEnd, TaskID: assignmentTask.ID, AssignmentID: "previous", SlotID: SlotOwnerResponsibility},
 		Effect{Sort: EffectAssignmentStart, TaskID: assignmentEndTask.ID, AssignmentID: "ending", SlotID: SlotOwnerResponsibility, Occupant: env.actor},
 	)); err != nil {
 		t.Fatal(err)
