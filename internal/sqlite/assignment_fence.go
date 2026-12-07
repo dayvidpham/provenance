@@ -1,7 +1,10 @@
 package sqlite
 
 import (
+	"context"
 	"fmt"
+
+	"github.com/dayvidpham/provenance/internal/fusedtx"
 )
 
 // This constant also supplies the trigger restored inside the locked tasks rebuild.
@@ -45,6 +48,37 @@ var assignmentFenceDDL = []string{
 // This independent empty table records installation without changing the
 // released v3 verified-ledger shape or commandeering a borrowed DB's PRAGMAs.
 const assignmentFenceMarkerDDL = `CREATE TABLE provenance_assignment_fence_installed (singleton INTEGER PRIMARY KEY CHECK(singleton=1)) STRICT`
+
+// RequireAssignmentFence checks the complete fence inside the caller's
+// transaction. Unlike activation, a write or replay must not accept absence.
+func RequireAssignmentFence(ctx context.Context, tx fusedtx.SQLReader) error {
+	var marker, fence, permitsDDL, trigger string
+	var count, version, watermark, maximum, permits int64
+	err := tx.QueryRow(ctx, `SELECT
+		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='provenance_assignment_fence_installed'),''),
+		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_fence'),''),
+		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_baseline_permits'),''),
+		COALESCE((SELECT sql FROM sqlite_master WHERE type='trigger' AND name='journal_assignment_start_fence'),''),
+		COUNT(*), COALESCE(MAX(version),0), COALESCE(MAX(historical_watermark),0),
+		(SELECT COALESCE(MAX(journal_id),0) FROM journal),
+		(SELECT COUNT(*) FROM journal_assignment_baseline_permits)
+		FROM journal_assignment_fence`).Scan(&marker, &fence, &permitsDDL, &trigger, &count, &version, &watermark, &maximum, &permits)
+	if err != nil {
+		return fmt.Errorf("assignment fence cannot be inspected before write or replay; no result was committed; restore a consistent backup: %w", err)
+	}
+	if marker != assignmentFenceMarkerDDL || fence != assignmentFenceDDL[0] || permitsDDL != assignmentFenceDDL[1] || trigger != assignmentFenceDDL[2] || count != 1 || version != 1 || watermark > maximum || permits != 0 {
+		return fmt.Errorf("assignment fence definition or state is missing, altered, or contains a leftover permit; no result was committed; restore a consistent backup")
+	}
+	return nil
+}
+
+func (scope *connScope) requireAssignmentFence() error {
+	if err := RequireAssignmentFence(scope.ctx, allocationSQLTx{conn: scope.conn}); err != nil {
+		return err
+	}
+	scope.assignmentFenceVerified = true
+	return nil
+}
 
 func (scope *connScope) installAssignmentFence() error {
 	var watermark int64

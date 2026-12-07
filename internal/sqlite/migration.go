@@ -248,11 +248,10 @@ func (scope *connScope) anchorLegacyBaselines(in journal.MigrationInput, ordered
 	// fail instantly with SQLITE_BUSY, bypassing busy_timeout, and roll back every
 	// baseline in the all-or-nothing batch.
 	err = runImmediateTransaction(scope.ctx, scope.conn, func() error {
-		if present, err := scope.checkAssignmentFence(); err != nil {
+		if err := scope.requireAssignmentFence(); err != nil {
 			return err
-		} else if !present {
-			return fmt.Errorf("MigrateLegacyBaseline: assignment fence is absent; reopen the store to activate the supported schema before migration")
 		}
+		defer func() { scope.assignmentFenceVerified = false }()
 		for i, legacy := range ordered {
 			op := baselineOperation(in, legacy, resolved[i])
 			if err := validateApplyInput(op); err != nil {

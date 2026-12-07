@@ -11,6 +11,12 @@ import (
 	"github.com/dayvidpham/provenance/internal/journal"
 )
 
+// CheckAssignmentFenceSnapshot refuses DBOS admission before it creates a
+// workflow. The actual reducer repeats this check inside its write transaction.
+func (db *DB) CheckAssignmentFenceSnapshot(ctx context.Context) error {
+	return db.withGovernedReadSnapshot(ctx, func(context.Context, allocationSQLTx) error { return nil })
+}
+
 // ReconstructGovernedGenesisSnapshot validates and reconstructs an existing
 // receipt in a read-only SQLite snapshot. An absent receipt is corruption and
 // this path never calls a reducer admission/write branch.
@@ -433,7 +439,12 @@ func (db *DB) withGovernedReadSnapshot(ctx context.Context, read func(context.Co
 		return fmt.Errorf("lease SQLite connection for governed receipt reconstruction: %w", err)
 	}
 	defer scope.release()
-	return runScopedTransaction(scope.ctx, scope.conn, "BEGIN", func() error { return read(scope.ctx, allocationSQLTx{conn: scope.conn}) })
+	return runScopedTransaction(scope.ctx, scope.conn, "BEGIN", func() error {
+		if err := scope.requireAssignmentFence(); err != nil {
+			return err
+		}
+		return read(scope.ctx, allocationSQLTx{conn: scope.conn})
+	})
 }
 
 // InitializeGovernedRoot owns the standalone BEGIN IMMEDIATE transaction for
@@ -449,6 +460,9 @@ func (db *DB) InitializeGovernedRoot(ctx context.Context, request allocation.Roo
 	}
 	defer scope.release()
 	if err := runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		if err := scope.requireAssignmentFence(); err != nil {
+			return err
+		}
 		closure, err = allocation.ReduceGenesis(scope.ctx, allocationSQLTx{conn: scope.conn}, request)
 		return err
 	}); err != nil {
@@ -471,6 +485,9 @@ func (db *DB) AllocateGovernedForAuthority(ctx context.Context, request allocati
 	}
 	defer scope.release()
 	if err := runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		if err := scope.requireAssignmentFence(); err != nil {
+			return err
+		}
 		closure, err = allocation.ReduceAllocation(scope.ctx, allocationSQLTx{conn: scope.conn}, request, authority)
 		return err
 	}); err != nil {
@@ -493,6 +510,9 @@ func (db *DB) AllocateGovernedComposedForAuthority(ctx context.Context, request 
 	}
 	defer scope.release()
 	if err := runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		if err := scope.requireAssignmentFence(); err != nil {
+			return err
+		}
 		result, err = ReduceComposedGovernedAllocation(scope.ctx, allocationSQLTx{conn: scope.conn}, request, authority)
 		return err
 	}); err != nil {

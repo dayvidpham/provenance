@@ -395,6 +395,13 @@ func (a *FusedGovernedAllocator) requireReady(ctx context.Context, operation Ope
 			return allocation.NewError(allocation.ErrorValidation, operation, "FusedGovernedAllocator."+method, "the caller context is already cancelled", "no DBOS workflow was started", "retry with an active context", context.Cause(ctx))
 		}
 	}
+	store, err := a.sqliteStore(operation)
+	if err != nil {
+		return err
+	}
+	if err := store.CheckAssignmentFenceSnapshot(ctx); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -897,6 +904,9 @@ func (a *FusedGovernedAllocator) initializeRootWorkflow(ctx dbos.Context, input 
 		return resultFrom(OperationClosure{}, err)
 	}
 	closure, err := fusedtx.Run(ctx, a.system, func(txCtx context.Context, tx fusedtx.SQLTx) (OperationClosure, error) {
+		if err := provenancesqlite.RequireAssignmentFence(txCtx, tx); err != nil {
+			return OperationClosure{}, err
+		}
 		return allocation.ReduceGenesis(txCtx, tx, request)
 	})
 	return resultFrom(closure, err)
@@ -908,6 +918,9 @@ func (a *FusedGovernedAllocator) allocateComposedWorkflow(ctx dbos.Context, inpu
 		return composedResultFrom(GovernedAllocationComposedResult{}, err)
 	}
 	result, err := fusedtx.Run(ctx, a.system, func(txCtx context.Context, tx fusedtx.SQLTx) (GovernedAllocationComposedResult, error) {
+		if err := provenancesqlite.RequireAssignmentFence(txCtx, tx); err != nil {
+			return GovernedAllocationComposedResult{}, err
+		}
 		outcome, err := provenancesqlite.ReduceComposedGovernedAllocationOutcome(txCtx, tx, request, input.Authority)
 		if err != nil {
 			// Typed reducer rejections remain durable DBOS outcomes and must not
@@ -938,6 +951,9 @@ func (a *FusedGovernedAllocator) allocateWorkflow(ctx dbos.Context, input fusedW
 		return resultFrom(OperationClosure{}, err)
 	}
 	closure, err := fusedtx.Run(ctx, a.system, func(txCtx context.Context, tx fusedtx.SQLTx) (OperationClosure, error) {
+		if err := provenancesqlite.RequireAssignmentFence(txCtx, tx); err != nil {
+			return OperationClosure{}, err
+		}
 		closure, err := allocation.ReduceAllocation(txCtx, tx, request, input.Authority)
 		if err != nil {
 			// Typed reducer rejections remain durable DBOS outcomes and must not

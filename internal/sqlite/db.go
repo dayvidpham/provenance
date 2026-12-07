@@ -150,21 +150,23 @@ func (target projectionTarget) label() string {
 // connScope is the package's connection-ownership contract. conn is pinned for
 // the scope's lifetime; release returns it to database/sql exactly once.
 type connScope struct {
-	conn             sqlConnection
-	stmts            map[stmtKey]*sql.Stmt
-	cacheReplay      bool
-	replayRow        *replayScanRow
-	replayAnchor     replayAnchorCache
-	replayDecoded    *decodedReplayRow
-	replayBatchSize  int
-	replayObserver   func(replayObservation)
-	replayCaller     string
-	ctx              context.Context
-	projectionTarget projectionTarget
-	releaseOnce      sync.Once
-	releaseFunc      func()
-	cancelOnce       sync.Once
-	cancelFunc       context.CancelFunc
+	conn        sqlConnection
+	stmts       map[stmtKey]*sql.Stmt
+	cacheReplay bool
+	// Valid only within the transaction that performed the fence check.
+	assignmentFenceVerified bool
+	replayRow               *replayScanRow
+	replayAnchor            replayAnchorCache
+	replayDecoded           *decodedReplayRow
+	replayBatchSize         int
+	replayObserver          func(replayObservation)
+	replayCaller            string
+	ctx                     context.Context
+	projectionTarget        projectionTarget
+	releaseOnce             sync.Once
+	releaseFunc             func()
+	cancelOnce              sync.Once
+	cancelFunc              context.CancelFunc
 	// restoreForeignKeysOff records that this lease turned PRAGMA foreign_keys ON
 	// over a borrowed connection that arrived with it OFF, so release owes the
 	// caller the OFF value back. It is written at bind and read at release, both

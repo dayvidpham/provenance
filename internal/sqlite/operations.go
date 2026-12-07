@@ -516,13 +516,10 @@ func (db *DB) applyPreparedOperation(ctx context.Context, in journal.OperationIn
 	// The advance is best-effort — its failure never fails the write — and it is
 	// skipped for idempotent replays that wrote nothing.
 	if transactionErr := runImmediateTransaction(scope.ctx, scope.conn, func() error {
-		present, err := scope.checkAssignmentFence()
-		if err != nil {
+		if err := scope.requireAssignmentFence(); err != nil {
 			return err
 		}
-		if !present {
-			return fmt.Errorf("Apply: assignment fence is missing before replay or write; nothing was committed; restore a consistent backup")
-		}
+		defer func() { scope.assignmentFenceVerified = false }()
 		eligible := scope.verifiedLedgerEligibleForAdvance()
 		before, err := scope.maxJournalID()
 		if err != nil {

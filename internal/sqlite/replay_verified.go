@@ -21,9 +21,13 @@ func (scope *connScope) exactReplayFactContextsVerified() bool {
 	if scope.ephemeralStore || !scope.verifiedLedgerMatches() {
 		return false
 	}
+	if !scope.assignmentFenceVerified {
+		if present, err := scope.checkAssignmentFence(); err != nil || !present {
+			return false
+		}
+	}
 	for _, check := range []func() (bool, error){
 		scope.activationSchemaObjectsCurrent,
-		scope.checkAssignmentFence,
 		scope.activationIDFormatCurrent,
 		scope.activationOperationsSchemaCurrent,
 		scope.activationFactContextSchemaCurrent,

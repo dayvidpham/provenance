@@ -115,6 +115,60 @@ func TestAssignmentFenceTamperRefusesNewWriteAndReplay(t *testing.T) {
 	}
 }
 
+func TestAssignmentFenceTamperRefusesStartAndTransfer(t *testing.T) {
+	for _, tc := range []struct{ name, mutation string }{
+		{"missing", `DROP TRIGGER journal_assignment_start_fence`},
+		{"altered", `DROP TRIGGER journal_assignment_start_fence; CREATE TRIGGER journal_assignment_start_fence BEFORE INSERT ON journal_authority_assignment_transitions BEGIN SELECT 1; END`},
+		{"permit", `INSERT INTO journal_assignment_baseline_permits VALUES ('op','task','assignment')`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openPoolFileDB(t)
+			actor := registerSoftwareActor(t, db, "fence-assignment")
+			boot := genesisBoot(t, db, actor)
+			task := ptypes.TaskID{Namespace: "fence-assignment", UUID: uuid.New()}
+			_, err := db.Apply(journal.OperationInput{OperationID: "fence-task", ActorID: actor, AuthorityJournalID: &boot, CommandDigest: []byte("create"), Effects: []journal.Effect{{Sort: journal.EffectTaskCreate, TaskID: task, Title: "task", Type: ptypes.TaskTypeTask, Priority: ptypes.PriorityMedium, Phase: ptypes.PhaseUnscoped}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := journal.OperationInput{OperationID: "fence-start", ActorID: actor, AuthorityJournalID: &boot, CommandDigest: []byte("start"), Effects: []journal.Effect{{Sort: journal.EffectAssignmentStart, ResultSlot: "start", TaskID: task, AssignmentID: "first", SlotID: journal.SlotOwnerResponsibility, Occupant: actor}}}
+			started, err := db.ApplyInitialAssignment(start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			authority := started.ResultSlots[0].ProducedJournalID
+			transfer := journal.OperationInput{OperationID: "fence-transfer", ActorID: actor, AuthorityJournalID: &authority, CommandDigest: []byte("transfer"), Effects: []journal.Effect{
+				{Sort: journal.EffectAssignmentEnd, TaskID: task, AssignmentID: "first", SlotID: journal.SlotOwnerResponsibility},
+				{Sort: journal.EffectAssignmentStart, TaskID: task, AssignmentID: "second", Predecessor: "first", SlotID: journal.SlotOwnerResponsibility, Occupant: actor},
+			}}
+			if _, err := db.ApplyAssignmentTransfer(transfer); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.db.Exec(tc.mutation); err != nil {
+				t.Fatal(err)
+			}
+			before := snapshotAllDurableTables(t, db)
+			freshStart, freshTransfer := start, transfer
+			freshStart.OperationID, freshTransfer.OperationID = "fence-start-new", "fence-transfer-new"
+			for _, call := range []struct {
+				name string
+				run  func() error
+			}{
+				{"start-replay", func() error { _, err := db.ApplyInitialAssignment(start); return err }},
+				{"start-new", func() error { _, err := db.ApplyInitialAssignment(freshStart); return err }},
+				{"transfer-replay", func() error { _, err := db.ApplyAssignmentTransfer(transfer); return err }},
+				{"transfer-new", func() error { _, err := db.ApplyAssignmentTransfer(freshTransfer); return err }},
+			} {
+				if err := call.run(); err == nil || !strings.Contains(err.Error(), "fence") {
+					t.Fatalf("%s error=%v; want fence refusal", call.name, err)
+				}
+				if after := snapshotAllDurableTables(t, db); !reflect.DeepEqual(before, after) {
+					t.Fatalf("%s changed durable rows", call.name)
+				}
+			}
+		})
+	}
+}
+
 func TestAssignmentFenceOldBinaryFreshOpen(t *testing.T) {
 	binary := os.Getenv("PROVENANCE_OLD_OPEN_BINARY")
 	if binary == "" {
