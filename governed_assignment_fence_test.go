@@ -2,6 +2,7 @@ package provenance_test
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -63,7 +64,7 @@ func TestGovernedAssignmentFenceRejectsTamper(t *testing.T) {
 				if _, err := db.Exec(tamper.sql); err != nil {
 					t.Fatal(err)
 				}
-				before := snapshotGovernedTables(t, db)
+				before := p.SnapshotAuditedDurableTablesForTest(t, db)
 				freshRoot := rootRequest
 				freshRoot.OperationID = "fence-root-new"
 				freshSimple := governedRequest("fence-simple-new", actor, binding.AssignmentID, 1)
@@ -82,7 +83,9 @@ func TestGovernedAssignmentFenceRejectsTamper(t *testing.T) {
 					if err := call.run(); err == nil || !strings.Contains(err.Error(), "fence") {
 						t.Fatalf("%s: expected fence error, got %v", call.name, err)
 					}
-					assertNoGovernedWrites(t, before, db)
+					if after := p.SnapshotAuditedDurableTablesForTest(t, db); !reflect.DeepEqual(before, after) {
+						t.Fatalf("%s changed durable table values: before=%v after=%v", call.name, before, after)
+					}
 				}
 			})
 		}
