@@ -187,6 +187,7 @@ type FusedGovernedAllocatorConfig struct {
 // root; it never closes caller-owned resources because callers supply neither a
 // root nor a database handle.
 type FusedGovernedAllocator struct {
+	fusedFenceHook
 	system      *fusedtx.System
 	tracker     Tracker
 	participant GovernedAllocationParticipant
@@ -903,6 +904,7 @@ func (a *FusedGovernedAllocator) initializeRootWorkflow(ctx dbos.Context, input 
 	if err != nil {
 		return resultFrom(OperationClosure{}, err)
 	}
+	a.beforeFusedFenceTransaction("root")
 	closure, err := fusedtx.Run(ctx, a.system, func(txCtx context.Context, tx fusedtx.SQLTx) (OperationClosure, error) {
 		if err := provenancesqlite.RequireAssignmentFence(txCtx, tx); err != nil {
 			return OperationClosure{}, err
@@ -917,6 +919,7 @@ func (a *FusedGovernedAllocator) allocateComposedWorkflow(ctx dbos.Context, inpu
 	if err != nil {
 		return composedResultFrom(GovernedAllocationComposedResult{}, err)
 	}
+	a.beforeFusedFenceTransaction("composed")
 	result, err := fusedtx.Run(ctx, a.system, func(txCtx context.Context, tx fusedtx.SQLTx) (GovernedAllocationComposedResult, error) {
 		if err := provenancesqlite.RequireAssignmentFence(txCtx, tx); err != nil {
 			return GovernedAllocationComposedResult{}, err
@@ -950,6 +953,7 @@ func (a *FusedGovernedAllocator) allocateWorkflow(ctx dbos.Context, input fusedW
 	if err != nil {
 		return resultFrom(OperationClosure{}, err)
 	}
+	a.beforeFusedFenceTransaction("allocation")
 	closure, err := fusedtx.Run(ctx, a.system, func(txCtx context.Context, tx fusedtx.SQLTx) (OperationClosure, error) {
 		if err := provenancesqlite.RequireAssignmentFence(txCtx, tx); err != nil {
 			return OperationClosure{}, err
