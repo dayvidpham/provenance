@@ -3,6 +3,8 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +12,43 @@ import (
 	"github.com/dayvidpham/provenance/pkg/ptypes"
 	"github.com/google/uuid"
 )
+
+func TestLegacyMigrationRefusesDamagedFence(t *testing.T) {
+	for _, tc := range []struct{ name, mutation string }{
+		{"missing", `DROP TRIGGER journal_assignment_start_fence`},
+		{"altered", `DROP TRIGGER journal_assignment_start_fence; CREATE TRIGGER journal_assignment_start_fence BEFORE INSERT ON journal_authority_assignment_transitions BEGIN SELECT 1; END`},
+		{"permit", `INSERT INTO journal_assignment_baseline_permits VALUES ('op','task','assignment')`},
+	} {
+		for _, replay := range []bool{false, true} {
+			t.Run(tc.name+map[bool]string{false: "/fresh", true: "/replay"}[replay], func(t *testing.T) {
+				db := openPoolFileDB(t)
+				actor := registerSoftwareActor(t, db, "migration-fence")
+				boot := genesisBoot(t, db, actor)
+				now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				row := journal.LegacyTaskRow{ID: ptypes.TaskID{Namespace: "migration-fence", UUID: uuid.New()}, Status: journal.TaskStatusClosed, RawOwner: "owner", CreatedAt: now, UpdatedAt: now, ClosedAt: &now}
+				if err := db.SeedLegacyTask(row); err != nil {
+					t.Fatal(err)
+				}
+				input := journal.MigrationInput{System: actor, BootstrapAuthority: boot, Legacy: []journal.LegacyTaskRow{row}, Owners: map[string]journal.ActorID{"owner": actor}}
+				if replay {
+					if _, err := db.MigrateLegacyBaseline(input); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := db.db.Exec(tc.mutation); err != nil {
+					t.Fatal(err)
+				}
+				before := snapshotAllDurableTables(t, db)
+				if _, err := db.MigrateLegacyBaseline(input); err == nil || !strings.Contains(err.Error(), "fence") {
+					t.Fatalf("migration error=%v; want fence refusal", err)
+				}
+				if after := snapshotAllDurableTables(t, db); !reflect.DeepEqual(before, after) {
+					t.Fatal("refused migration changed durable rows")
+				}
+			})
+		}
+	}
+}
 
 func TestClosedLegacyBaselinePermitLifecycle(t *testing.T) {
 	for _, fault := range []bool{false, true} {
