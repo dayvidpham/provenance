@@ -31,6 +31,10 @@ type activationSchemaObject struct {
 // them must not move verifiedShapeID and invalidate every existing ledger.
 // activationSchemaObjectsCurrent requires them through verifiedLedgerObjects
 // instead, and activationSchemaIsPristine allows them as ledger-owned extras.
+// The assignment fence objects are listed here for schema currency but excluded
+// from the released v3 ledger shape and covered-table vector. Unlike journal
+// data, their complete definitions, singleton and empty permit table are
+// checked on every open by checkAssignmentFence before ledger trust is used.
 var expectedActivationObjects = []activationSchemaObject{
 	// ensureSchema reference and domain relations.
 	{"table", "statuses"},
