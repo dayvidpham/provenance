@@ -516,6 +516,10 @@ func (db *DB) applyPreparedOperation(ctx context.Context, in journal.OperationIn
 	// The advance is best-effort — its failure never fails the write — and it is
 	// skipped for idempotent replays that wrote nothing.
 	if transactionErr := runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		if err := scope.requireAssignmentFence(); err != nil {
+			return err
+		}
+		defer func() { scope.assignmentFenceVerified = false }()
 		eligible := scope.verifiedLedgerEligibleForAdvance()
 		before, err := scope.maxJournalID()
 		if err != nil {
@@ -677,6 +681,12 @@ func (scope *connScope) foldPreparedOperation(in journal.OperationInput, prepare
 			txErr = err
 		}
 		return res, err
+	}
+	if options.initialAssignment != nil {
+		if checkErr := scope.checkInitialAssignment(*options.initialAssignment); checkErr != nil {
+			txErr = checkErr
+			return journal.CommittedResult{}, txErr
+		}
 	}
 	// The distinct transfer path authenticates predecessor liveness only after
 	// replay/conflict admission. Generic Apply always has a nil lease here.
@@ -979,7 +989,7 @@ func (scope *connScope) foldAssignmentStart(in journal.OperationInput, jid int64
 	}
 	occupant := eff.Occupant
 	if occupant.Namespace == "" {
-		occupant = in.ActorID
+		return fmt.Errorf("assignment start: assignment %q requires an explicit registered occupant; no operation was written", eff.AssignmentID)
 	}
 	slot, err := slotDBID(eff.SlotID)
 	if err != nil {

@@ -102,6 +102,10 @@ func (db *DB) ProveAbsentComposedGovernedAllocationFailure(ctx context.Context, 
 		nonDomain     error
 	)
 	err = runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		if err := scope.requireAssignmentFence(); err != nil {
+			return err
+		}
+		defer func() { scope.assignmentFenceVerified = false }()
 		var present int
 		lookupErr := scope.conn.QueryRowContext(scope.ctx, `SELECT 1 FROM governed_allocation_operations WHERE operation_id=?1`, string(request.Allocation.OperationID)).Scan(&present)
 		if lookupErr == nil {

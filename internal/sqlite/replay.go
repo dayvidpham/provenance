@@ -760,6 +760,22 @@ func (scope *connScope) validateCanonicalOperationsAfter(after int64) error {
 					return fmt.Errorf("startup canonical operation %d transfer authority: %w", op.anchor, err)
 				}
 				if matches {
+					if lease.parent != "" {
+						parent, _, err := scope.episodeParent(lease.previous)
+						if err != nil {
+							return fmt.Errorf("startup canonical operation %d transfer parent: %w", op.anchor, err)
+						}
+						if parent != lease.parent {
+							return canonicalCorruption(op.anchor, "assignment transfer parent", string(lease.parent), string(parent))
+						}
+						active, err := scope.episodeActiveAt(parent, rows[1])
+						if err != nil {
+							return fmt.Errorf("startup canonical operation %d transfer parent liveness: %w", op.anchor, err)
+						}
+						if !active {
+							return canonicalCorruption(op.anchor, "assignment transfer parent liveness", "inactive at successor start", "active at successor start")
+						}
+					}
 					active, err := scope.episodeActiveAt(lease.previous, rows[0])
 					if err != nil {
 						return fmt.Errorf("startup canonical operation %d transfer predecessor liveness: %w", op.anchor, err)

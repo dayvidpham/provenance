@@ -140,7 +140,10 @@ var verifiedTriggerEvents = []string{"INSERT", "UPDATE", "DELETE"}
 // of literals because every statement this package executes must be decidable
 // from source (TestProductionSQLTextIsDecidableFromSource), and
 // TestVerifiedLedgerCoveredTablesMatchActivationObjects pins it to the tables
-// expectedActivationObjects declares so the two cannot drift. The two ledger
+// expectedActivationObjects declares, except for the assignment fence tables:
+// their complete contents and definitions are checked on every open by
+// checkAssignmentFence instead. This keeps released v3 ledger proofs usable.
+// The two ledger
 // tables themselves are excluded: this package writes the generation and the
 // ledger deliberately, and a trigger on them would make the ledger's own write
 // look like a store change.
@@ -525,6 +528,12 @@ func verifiedShapeID() string {
 		b.WriteString(verifiedLedgerVersion)
 		b.WriteString("\nobjects")
 		for _, object := range expectedActivationObjects {
+			// Fence state and exact DDL are checked on every open by
+			// checkAssignmentFence, independently of the verified ledger.
+			// Keep these post-v3 objects out of the released v3 shape.
+			if object.name == "provenance_assignment_fence_installed" || object.name == "journal_assignment_fence" || object.name == "journal_assignment_baseline_permits" || object.name == "journal_assignment_start_fence" {
+				continue
+			}
 			fmt.Fprintf(&b, "\n%s\x00%s", object.kind, object.name)
 		}
 		b.WriteString("\nobsolete")

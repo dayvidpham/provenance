@@ -90,6 +90,18 @@ func (scope *connScope) rebuildTasksWatermark(shape tasksWatermarkShape) (err er
 	// already-failed path is how a connection silently stops enforcing.
 	defer func() { err = restoreFK(err) }()
 	return runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		// The fence is dropped only while this connection owns BEGIN IMMEDIATE;
+		// SQLite cannot commit another writer before its exact recreation.
+		present, err := scope.checkAssignmentFence()
+		if err != nil {
+			return fmt.Errorf("rebuildTasksWatermark: validate assignment fence: %w", err)
+		}
+		if !present {
+			return fmt.Errorf("rebuildTasksWatermark: assignment fence missing; reopen a supported store before rebuilding tasks")
+		}
+		if _, err := scope.conn.ExecContext(scope.ctx, `DROP TRIGGER journal_assignment_start_fence`); err != nil {
+			return fmt.Errorf("rebuildTasksWatermark: remove verified fence inside write transaction: %w", err)
+		}
 		if _, err := scope.conn.ExecContext(scope.ctx, shape.createRebuildQuery()); err != nil {
 			return fmt.Errorf("rebuildTasksWatermark: create rebuild table: %w", err)
 		}
@@ -101,6 +113,12 @@ func (scope *connScope) rebuildTasksWatermark(shape tasksWatermarkShape) (err er
 		}
 		if _, err := scope.conn.ExecContext(scope.ctx, "ALTER TABLE tasks_watermark_rebuild RENAME TO tasks"); err != nil {
 			return fmt.Errorf("rebuildTasksWatermark: rename rebuilt table: %w", err)
+		}
+		if _, err := scope.conn.ExecContext(scope.ctx, assignmentStartFenceDDL); err != nil {
+			return fmt.Errorf("rebuildTasksWatermark: restore assignment fence: %w", err)
+		}
+		if present, err := scope.checkAssignmentFence(); err != nil || !present {
+			return fmt.Errorf("rebuildTasksWatermark: restored assignment fence is not valid: %v", err)
 		}
 		for _, statement := range []string{
 			"CREATE INDEX IF NOT EXISTS idx_tasks_namespace ON tasks (namespace)",

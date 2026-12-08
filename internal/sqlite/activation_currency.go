@@ -31,7 +31,12 @@ type activationSchemaObject struct {
 // them must not move verifiedShapeID and invalidate every existing ledger.
 // activationSchemaObjectsCurrent requires them through verifiedLedgerObjects
 // instead, and activationSchemaIsPristine allows them as ledger-owned extras.
+// The assignment fence objects are listed here for schema currency but excluded
+// from the released v3 ledger shape and covered-table vector. Unlike journal
+// data, their complete definitions, singleton and empty permit table are
+// checked on every open by checkAssignmentFence before ledger trust is used.
 var expectedActivationObjects = []activationSchemaObject{
+	{"table", "provenance_assignment_fence_installed"},
 	// ensureSchema reference and domain relations.
 	{"table", "statuses"},
 	{"table", "priorities"},
@@ -90,6 +95,9 @@ var expectedActivationObjects = []activationSchemaObject{
 	{"table", "journal_authority_bootstraps"},
 	{"table", "journal_authority_assignment_episodes"},
 	{"table", "journal_authority_assignment_transitions"},
+	{"table", "journal_assignment_fence"},
+	{"table", "journal_assignment_baseline_permits"},
+	{"trigger", "journal_assignment_start_fence"},
 	{"table", "journal_decisions"},
 	{"table", "journal_evidence"},
 	{"trigger", "journal_operations_canonical_insert"},
@@ -167,6 +175,7 @@ const (
 func (scope *connScope) activationWouldChangeNothing(models []ptypes.ModelEntry) bool {
 	checks := []func() (bool, error){
 		scope.activationSchemaObjectsCurrent,
+		scope.checkAssignmentFence,
 		scope.activationIDFormatCurrent,
 		scope.activationOperationsSchemaCurrent,
 		scope.activationFactContextSchemaCurrent,

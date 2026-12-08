@@ -118,6 +118,10 @@ func (db *DB) ApplyBatchContext(ctx context.Context, inputs []journal.OperationI
 	outcomes := notRecordedBatchRecords(len(inputs))
 	failIndex := -1
 	transactionErr := runImmediateTransaction(scope.ctx, scope.conn, func() error {
+		if err := scope.requireAssignmentFence(); err != nil {
+			return err
+		}
+		defer func() { scope.assignmentFenceVerified = false }()
 		// The sanctioned-write induction shares this one transaction: the
 		// pre-check runs before the first fold over the pre-write snapshot, and
 		// the ledger advance runs after the last fold and the once-per-batch

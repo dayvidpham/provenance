@@ -1234,6 +1234,9 @@ func TestActorOwnershipProjectionMismatchIsTyped(t *testing.T) {
 			name: "other-occupant",
 			mutate: func(t *testing.T, db *DB, fixture actorOwnershipFixture) {
 				t.Helper()
+				if _, err := db.Apply(journal.OperationInput{OperationID: "end-before-mismatching-start", ActorID: fixture.actor, AuthorityJournalID: &fixture.boot, CommandDigest: []byte("end"), Effects: []journal.Effect{{Sort: journal.EffectAssignmentEnd, AssignmentID: "ownership-start", TaskID: fixture.task, SlotID: journal.SlotOwnerResponsibility}}}); err != nil {
+					t.Fatal(err)
+				}
 				startActorOwnershipTask(t, db, fixture.other, fixture.boot, fixture.task, "mismatching-start", actorOwnershipMaterialKind, json.RawMessage(`{"other":true}`), false)
 				execActorOwnershipTestSQL(t, db, "UPDATE tasks SET owner_id=?1 WHERE id=?2", fixture.actor.String(), fixture.task.String())
 			},

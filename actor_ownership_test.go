@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	p "github.com/dayvidpham/provenance"
+	"github.com/dayvidpham/provenance/internal/sqlite"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
@@ -201,13 +202,43 @@ func TestActorOwnershipEndedEpisodeIsAbsent(t *testing.T) {
 }
 
 func TestActorOwnershipNewestActiveEpisodeWinsLikeTheWriter(t *testing.T) {
-	store := openActorOwnershipStore(t, "memory")
+	db, _ := openFileDB(t)
+	tracker, err := p.OpenBorrowedSQLite(db, p.WithModelRegistry(p.NewRegistry(nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tracker.Close() })
+	store := actorOwnershipStore{tracker: tracker, api: tracker.Journal().(p.ActorOwnershipQueryAPI)}
 	older := registerActorOwnershipActor(t, store.tracker, "actor-ownership-newest", "older")
 	newer := registerActorOwnershipActor(t, store.tracker, "actor-ownership-newest", "newer")
 	boot := actorOwnershipGenesis(t, store.tracker, older, "newest-genesis")
 	task := createActorOwnershipTask(t, store.tracker, older, boot, "two-active", p.PhaseWorkerSlices)
 	startActorOwnershipTask(t, store.tracker, older, older, boot, task, "newest-start-a", []byte(`{"episode":"a"}`), false)
-	startActorOwnershipTask(t, store.tracker, older, newer, boot, task, "newest-start-b", []byte(`{"episode":"b"}`), false)
+	historical, err := sqlite.OpenBorrowed(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = historical.Close() })
+	// Construct the overlap as historical data, before the assignment fence
+	// existed. Reopen through production activation before querying it.
+	if _, err := db.Exec(`DROP TRIGGER journal_assignment_start_fence; DROP TABLE journal_assignment_baseline_permits; DROP TABLE journal_assignment_fence; DROP TABLE provenance_assignment_fence_installed`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = historical.AdversarialApplyPreFence(p.OperationInput{OperationID: "newest-start-b", ActorID: older, AuthorityJournalID: &boot, CommandDigest: []byte("newest-start-b-command"), Effects: []p.Effect{
+		{Sort: p.EffectAssignmentStart, ResultSlot: "start", AssignmentID: "newest-start-b", TaskID: task, SlotID: p.SlotOwnerResponsibility, Occupant: newer},
+		{Sort: p.EffectTaskEvent, ResultSlot: "material", TaskID: task, EventKind: actorOwnershipMaterialKind, Payload: []byte(`{"episode":"b"}`)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tracker, err = p.OpenBorrowedSQLite(db, p.WithModelRegistry(p.NewRegistry(nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = actorOwnershipStore{tracker: tracker, api: tracker.Journal().(p.ActorOwnershipQueryAPI)}
 
 	oldSnapshot, err := store.api.QueryActorOwnership(context.Background(), p.ActorOwnershipQuery{Actor: older, MaterialKinds: []p.EventKind{actorOwnershipMaterialKind}})
 	if err != nil || len(oldSnapshot.Tasks) != 0 {
