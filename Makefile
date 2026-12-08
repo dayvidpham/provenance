@@ -16,10 +16,9 @@ lint:
 test: test-testhooks
 	CGO_ENABLED=1 go test -race -shuffle=on -fullpath -timeout=20m ./...
 
-# These public test-hook regressions are excluded from the default build.
-# Keep the explicit set in sync with the provenance_testhooks-tagged tests.
+# Discover and run only tests added by the provenance_testhooks build tag.
 test-testhooks:
-	CGO_ENABLED=1 go test -race -shuffle=on -fullpath -timeout=20m -tags provenance_testhooks -run '^(TestBorrowedActivationPublicCancelDuringContendedAttempt|TestFusedFenceAfterAdmission)$$' .
+	sh scripts/test-testhooks.sh
 
 # Focused local iteration under the same race-only policy. Narrow with PKG/RUN
 # rather than by dropping -race, e.g.

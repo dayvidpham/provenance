@@ -68,8 +68,8 @@ Rules:
   race detector under `CGO_ENABLED=1`. There is no separate non-race wave.
 - The authoritative full-suite gate is
   `CGO_ENABLED=1 go test -race -shuffle=on -fullpath -timeout=20m ./...`.
-- Run `make test-testhooks` as well for the race-enabled
-  `provenance_testhooks` regressions excluded from the default suite.
+- Run `make test-testhooks` as well to discover and run the race-enabled
+  tests added by `provenance_testhooks` across packages.
 - Use `-run` to narrow scope during iteration; the flags above are otherwise
   unchanged.
 - Synchronization primitives are permitted. Each new production primitive must
