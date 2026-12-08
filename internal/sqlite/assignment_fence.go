@@ -49,27 +49,93 @@ var assignmentFenceDDL = []string{
 // released v3 verified-ledger shape or commandeering a borrowed DB's PRAGMAs.
 const assignmentFenceMarkerDDL = `CREATE TABLE provenance_assignment_fence_installed (singleton INTEGER PRIMARY KEY CHECK(singleton=1)) STRICT`
 
+const assignmentFenceDDLSelect = `
+	COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='provenance_assignment_fence_installed'),''),
+	COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_fence'),''),
+	COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_baseline_permits'),''),
+	COALESCE((SELECT sql FROM sqlite_master WHERE type='trigger' AND name='journal_assignment_start_fence'),'')`
+
+const assignmentFenceStateSelect = `COUNT(*), COALESCE(MAX(version),0), COALESCE(MAX(historical_watermark),0),
+	(SELECT COALESCE(MAX(journal_id),0) FROM journal),
+	(SELECT COUNT(*) FROM journal_assignment_baseline_permits)`
+
+type assignmentFenceInspection struct {
+	present       bool
+	markerPresent bool
+}
+
+func inspectAssignmentFence(ctx context.Context, reader fusedtx.SQLReader, requirePresent bool) (assignmentFenceInspection, error) {
+	const writeRefusal = "assignment fence definition or state is missing, altered, or contains a leftover permit; no result was committed; restore a consistent backup"
+	var marker, fence, permitsDDL, trigger string
+	var count, version, watermark, maximum, permits int64
+	if requirePresent {
+		err := reader.QueryRow(ctx, `SELECT `+assignmentFenceDDLSelect+`, `+assignmentFenceStateSelect+` FROM journal_assignment_fence`).
+			Scan(&marker, &fence, &permitsDDL, &trigger, &count, &version, &watermark, &maximum, &permits)
+		if err != nil {
+			return assignmentFenceInspection{}, fmt.Errorf("assignment fence cannot be inspected before write or replay; no result was committed; restore a consistent backup: %w", err)
+		}
+	} else {
+		if err := reader.QueryRow(ctx, `SELECT `+assignmentFenceDDLSelect).Scan(&marker, &fence, &permitsDDL, &trigger); err != nil {
+			return assignmentFenceInspection{}, fmt.Errorf("inspect assignment fence installation marker: %w", err)
+		}
+	}
+
+	if marker != "" && marker != assignmentFenceMarkerDDL {
+		if requirePresent {
+			return assignmentFenceInspection{}, fmt.Errorf(writeRefusal)
+		}
+		return assignmentFenceInspection{}, fmt.Errorf("assignment fence installation marker is altered; refusing store — restore a consistent backup")
+	}
+
+	names := []string{"journal_assignment_fence", "journal_assignment_baseline_permits", "journal_assignment_start_fence"}
+	definitions := []string{fence, permitsDDL, trigger}
+	presentCount := 0
+	for _, definition := range definitions {
+		if definition != "" {
+			presentCount++
+		}
+	}
+	if presentCount == 0 {
+		if requirePresent {
+			return assignmentFenceInspection{}, fmt.Errorf(writeRefusal)
+		}
+		if marker != "" {
+			return assignmentFenceInspection{}, fmt.Errorf("assignment fence was installed but all its objects are missing; refusing store without repair — restore a consistent backup")
+		}
+		return assignmentFenceInspection{}, nil
+	}
+	for i, name := range names {
+		if definitions[i] != assignmentFenceDDL[i] {
+			if requirePresent {
+				return assignmentFenceInspection{}, fmt.Errorf(writeRefusal)
+			}
+			return assignmentFenceInspection{}, fmt.Errorf("assignment fence %q is missing or altered; refusing store without repairing it — restore the complete fence from a consistent backup", name)
+		}
+	}
+	if requirePresent && marker != assignmentFenceMarkerDDL {
+		return assignmentFenceInspection{}, fmt.Errorf(writeRefusal)
+	}
+
+	if !requirePresent {
+		if err := reader.QueryRow(ctx, `SELECT `+assignmentFenceStateSelect+` FROM journal_assignment_fence`).
+			Scan(&count, &version, &watermark, &maximum, &permits); err != nil {
+			return assignmentFenceInspection{}, fmt.Errorf("inspect assignment fence state: %w", err)
+		}
+	}
+	if count != 1 || version != 1 || watermark > maximum || permits != 0 {
+		if requirePresent {
+			return assignmentFenceInspection{}, fmt.Errorf(writeRefusal)
+		}
+		return assignmentFenceInspection{}, fmt.Errorf("assignment fence state is invalid or contains a leftover baseline permit; refusing store — restore a consistent backup")
+	}
+	return assignmentFenceInspection{present: true, markerPresent: marker != ""}, nil
+}
+
 // RequireAssignmentFence checks the complete fence inside the caller's
 // transaction. Unlike activation, a write or replay must not accept absence.
 func RequireAssignmentFence(ctx context.Context, tx fusedtx.SQLReader) error {
-	var marker, fence, permitsDDL, trigger string
-	var count, version, watermark, maximum, permits int64
-	err := tx.QueryRow(ctx, `SELECT
-		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='provenance_assignment_fence_installed'),''),
-		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_fence'),''),
-		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_baseline_permits'),''),
-		COALESCE((SELECT sql FROM sqlite_master WHERE type='trigger' AND name='journal_assignment_start_fence'),''),
-		COUNT(*), COALESCE(MAX(version),0), COALESCE(MAX(historical_watermark),0),
-		(SELECT COALESCE(MAX(journal_id),0) FROM journal),
-		(SELECT COUNT(*) FROM journal_assignment_baseline_permits)
-		FROM journal_assignment_fence`).Scan(&marker, &fence, &permitsDDL, &trigger, &count, &version, &watermark, &maximum, &permits)
-	if err != nil {
-		return fmt.Errorf("assignment fence cannot be inspected before write or replay; no result was committed; restore a consistent backup: %w", err)
-	}
-	if marker != assignmentFenceMarkerDDL || fence != assignmentFenceDDL[0] || permitsDDL != assignmentFenceDDL[1] || trigger != assignmentFenceDDL[2] || count != 1 || version != 1 || watermark > maximum || permits != 0 {
-		return fmt.Errorf("assignment fence definition or state is missing, altered, or contains a leftover permit; no result was committed; restore a consistent backup")
-	}
-	return nil
+	_, err := inspectAssignmentFence(ctx, tx, true)
+	return err
 }
 
 func (scope *connScope) requireAssignmentFence() error {
@@ -102,59 +168,18 @@ func (scope *connScope) installAssignmentFence() error {
 // checkAssignmentFence distinguishes a pre-fence store from a damaged fence.
 // A caller holding the writer transaction may install only the former.
 func (scope *connScope) checkAssignmentFence() (bool, error) {
-	names := []string{"journal_assignment_fence", "journal_assignment_baseline_permits", "journal_assignment_start_fence"}
-	var marker, fence, permitsDDL, trigger string
-	err := scope.conn.QueryRowContext(scope.ctx, `SELECT
-		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='provenance_assignment_fence_installed'),''),
-		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_fence'),''),
-		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='journal_assignment_baseline_permits'),''),
-		COALESCE((SELECT sql FROM sqlite_master WHERE type='trigger' AND name='journal_assignment_start_fence'),'')`).Scan(&marker, &fence, &permitsDDL, &trigger)
-	if err != nil {
-		return false, fmt.Errorf("inspect assignment fence installation marker: %w", err)
-	}
-	if marker != "" && marker != assignmentFenceMarkerDDL {
-		return false, fmt.Errorf("assignment fence installation marker is altered; refusing store — restore a consistent backup")
-	}
-	definitions := []string{fence, permitsDDL, trigger}
-	present := 0
-	for _, definition := range definitions {
-		if definition != "" {
-			present++
-		}
-	}
-	if present == 0 {
-		if marker != "" {
-			return false, fmt.Errorf("assignment fence was installed but all its objects are missing; refusing store without repair — restore a consistent backup")
-		}
-		return false, nil
-	}
-	for i := range names {
-		if definitions[i] != assignmentFenceDDL[i] {
-			return false, fmt.Errorf("assignment fence %q is missing or altered; refusing store without repairing it — restore the complete fence from a consistent backup", names[i])
-		}
-	}
-	var count, version, watermark, maximum, permits int64
-	err = scope.conn.QueryRowContext(scope.ctx, `SELECT COUNT(*), COALESCE(MAX(version),0), COALESCE(MAX(historical_watermark),0), (SELECT COALESCE(MAX(journal_id),0) FROM journal), (SELECT COUNT(*) FROM journal_assignment_baseline_permits) FROM journal_assignment_fence`).Scan(&count, &version, &watermark, &maximum, &permits)
-	if err != nil {
-		return false, fmt.Errorf("inspect assignment fence state: %w", err)
-	}
-	if count != 1 || version != 1 || watermark > maximum || permits != 0 {
-		return false, fmt.Errorf("assignment fence state is invalid or contains a leftover baseline permit; refusing store — restore a consistent backup")
-	}
-	return true, nil
+	status, err := inspectAssignmentFence(scope.ctx, allocationSQLTx{conn: scope.conn}, false)
+	return status.present, err
 }
 
 func (scope *connScope) ensureAssignmentFence() error {
-	present, err := scope.checkAssignmentFence()
-	if err != nil || present {
-		if err == nil && present {
-			var marker int
-			if err := scope.conn.QueryRowContext(scope.ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='provenance_assignment_fence_installed'`).Scan(&marker); err != nil {
-				return err
-			}
-			if marker == 0 {
-				_, err = scope.conn.ExecContext(scope.ctx, assignmentFenceMarkerDDL)
-			}
+	status, err := inspectAssignmentFence(scope.ctx, allocationSQLTx{conn: scope.conn}, false)
+	if err != nil {
+		return err
+	}
+	if status.present {
+		if !status.markerPresent {
+			_, err = scope.conn.ExecContext(scope.ctx, assignmentFenceMarkerDDL)
 		}
 		return err
 	}
