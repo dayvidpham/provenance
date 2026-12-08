@@ -14,10 +14,13 @@ detector. The typical full-suite invocation is:
 CGO_ENABLED=1 go test -race -shuffle=on -fullpath -timeout=20m ./...
 ```
 
-The default build excludes the `provenance_testhooks` regressions. This gate
-compares tagged and default test listings per package, fails if discovery fails
-or finds no tag-only tests, and runs the discovered tests under the race
-detector. It is also included in `make test` and CI:
+The default build excludes `provenance_testhooks` files. This gate compares
+default and tagged file listings (`GoFiles`, `TestGoFiles`, `XTestGoFiles`) per
+package in both directions (files added or excluded by the tag), fails if
+discovery fails or finds no affected packages, and runs each affected package's
+full tagged suite under the race detector. Tagged package suites intentionally
+run twice — once here and once in the default full suite — as an accepted
+duplicate-suite cost. This gate is included in `make test` and CI:
 
 ```bash
 make test-testhooks

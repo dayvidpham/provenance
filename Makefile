@@ -10,13 +10,15 @@ lint:
 	go vet ./...
 	ast-grep scan --config sgconfig.yml --globs '!vendor/**' --globs '!worktree/**' .
 
-# One authoritative race suite, matching flake.nix and TESTING.md. There is no
-# non-race wave: running the suite twice covers no extra configuration. No
-# invocation specifies -count, -p, or -parallel. CGO_ENABLED=0 is build-only.
+# One full default race suite plus the tagged package suites. Tagged packages
+# run twice intentionally (accepted duplicate-suite cost): tagged files can
+# change production code, existing tests, or subtests. No invocation specifies
+# -count, -p, or -parallel. CGO_ENABLED=0 is build-only.
 test: test-testhooks
 	CGO_ENABLED=1 go test -race -shuffle=on -fullpath -timeout=20m ./...
 
-# Discover and run only tests added by the provenance_testhooks build tag.
+# Discover packages whose file set changes under provenance_testhooks and run
+# each affected package's full tagged suite.
 test-testhooks:
 	sh scripts/test-testhooks.sh
 

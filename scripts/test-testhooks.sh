@@ -1,63 +1,86 @@
 #!/bin/sh
-# Run only tests added by the provenance_testhooks build tag, per package.
+# Run complete tagged suites for packages whose file set changes under provenance_testhooks.
 set -eu
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/provenance-testhooks.XXXXXXXX")
 cleanup() {
-	rm -f "$tmp/default.log" "$tmp/tagged.log" "$tmp/default.tests" \
-		"$tmp/tagged.tests" "$tmp/only.tests" "$tmp/packages"
+	rm -f "$tmp/default.log" "$tmp/tagged.log" \
+		"$tmp/default.files.raw" "$tmp/tagged.files.raw" \
+		"$tmp/default.files" "$tmp/tagged.files" \
+		"$tmp/added.files" "$tmp/excluded.files" "$tmp/packages"
 	rmdir "$tmp"
 }
 trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
 export CGO_ENABLED=1
-if ! go test -race -shuffle=on -fullpath -timeout=20m -list '^Test' ./... >"$tmp/default.log" 2>&1; then
+format='{{ $p := .ImportPath }}{{ range .GoFiles }}{{ printf "%s\tgo\t%s\n" $p . }}{{ end }}{{ range .TestGoFiles }}{{ printf "%s\ttest\t%s\n" $p . }}{{ end }}{{ range .XTestGoFiles }}{{ printf "%s\txtest\t%s\n" $p . }}{{ end }}'
+if ! go list -f "$format" ./... >"$tmp/default.log" 2>&1; then
 	cat "$tmp/default.log" >&2
-	echo "Failed to list default tests; tagged gate did not run." >&2
+	echo "Failed to list default package files; tagged gate did not run." >&2
 	exit 1
 fi
-if ! go test -race -shuffle=on -fullpath -timeout=20m -tags provenance_testhooks -list '^Test' ./... >"$tmp/tagged.log" 2>&1; then
+if ! go list -tags provenance_testhooks -f "$format" ./... >"$tmp/tagged.log" 2>&1; then
 	cat "$tmp/tagged.log" >&2
-	echo "Failed to list tagged tests; tagged gate did not run." >&2
+	echo "Failed to list tagged package files; tagged gate did not run." >&2
 	exit 1
 fi
 
-# go test prints each package's test names immediately before its "ok" line.
-# Associate names with that package before comparing, so identical test names
-# in different packages cannot hide one another.
-list_tests() {
-	awk '
-		/^Test[[:alnum:]_]*$/ { tests[++n] = $0; next }
-		/^ok[[:space:]]/ {
-			for (i = 1; i <= n; i++) print $2 "\t" tests[i]
-			n = 0
+parse_files() {
+	if ! awk -F '\t' '
+		NF != 3 || $1 == "" || ($2 != "go" && $2 != "test" && $2 != "xtest") || $3 == "" {
+			exit 1
 		}
-	' "$1" | LC_ALL=C sort -u >"$2"
+		{ print }
+	' "$1" >"$2.raw"; then
+		return 1
+	fi
+	if [ ! -s "$2.raw" ]; then
+		return 1
+	fi
+	LC_ALL=C sort -u "$2.raw" >"$2"
 }
-list_tests "$tmp/default.log" "$tmp/default.tests"
-list_tests "$tmp/tagged.log" "$tmp/tagged.tests"
-if [ ! -s "$tmp/default.tests" ] || [ ! -s "$tmp/tagged.tests" ]; then
-	echo "Test listing could not be parsed; tagged gate did not run." >&2
+
+if ! parse_files "$tmp/default.log" "$tmp/default.files"; then
+	echo "Default package-file listing could not be parsed; tagged gate did not run." >&2
 	exit 1
 fi
-LC_ALL=C comm -13 "$tmp/default.tests" "$tmp/tagged.tests" >"$tmp/only.tests"
-if [ ! -s "$tmp/only.tests" ]; then
-	echo "No tag-only tests were discovered; tagged gate cannot succeed." >&2
+if ! parse_files "$tmp/tagged.log" "$tmp/tagged.files"; then
+	echo "Tagged package-file listing could not be parsed; tagged gate did not run." >&2
 	exit 1
 fi
 
-echo "Discovered provenance_testhooks-only tests:"
-cat "$tmp/only.tests"
-awk -F '\t' '
-	$1 != package {
-		if (package != "") print package, names
-		package = $1; names = $2; next
-	}
-	{ names = names "|" $2 }
-	END { if (package != "") print package, names }
-' "$tmp/only.tests" >"$tmp/packages"
-while read -r package names; do
+# Compare package and file pairs in both directions across GoFiles, TestGoFiles,
+# and XTestGoFiles: a tagged build can add or exclude production or test files,
+# altering existing tests or subtests without introducing a new top-level name.
+LC_ALL=C comm -13 "$tmp/default.files" "$tmp/tagged.files" >"$tmp/added.files"
+LC_ALL=C comm -23 "$tmp/default.files" "$tmp/tagged.files" >"$tmp/excluded.files"
+if [ ! -s "$tmp/added.files" ] && [ ! -s "$tmp/excluded.files" ]; then
+	echo "No packages affected by provenance_testhooks were discovered; tagged gate cannot succeed." >&2
+	exit 1
+fi
+
+if [ -s "$tmp/added.files" ]; then
+	echo "Discovered files added by provenance_testhooks:"
+	cat "$tmp/added.files"
+fi
+if [ -s "$tmp/excluded.files" ]; then
+	echo "Discovered files excluded by provenance_testhooks:"
+	cat "$tmp/excluded.files"
+fi
+
+{
+	cut -f 1 "$tmp/added.files"
+	cut -f 1 "$tmp/excluded.files"
+} | LC_ALL=C sort -u >"$tmp/packages"
+if [ ! -s "$tmp/packages" ]; then
+	echo "No affected packages could be extracted; tagged gate did not run." >&2
+	exit 1
+fi
+
+echo "Running complete tagged race suites for:"
+cat "$tmp/packages"
+while IFS= read -r package; do
 	go test -race -shuffle=on -fullpath -timeout=20m -tags provenance_testhooks \
-		-v -run "^($names)$" "$package"
+		"$package"
 done <"$tmp/packages"
