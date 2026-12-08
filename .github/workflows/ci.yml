@@ -72,6 +72,9 @@ jobs:
         # never conflated in the same job's output.
         run: go test -count=1 -shuffle=on -timeout=15m ./...
 
+      - name: Tagged test-hook regressions
+        run: make test-testhooks
+
   race:
     name: Race Tests
     runs-on: ubuntu-latest

@@ -14,6 +14,13 @@ detector. The typical full-suite invocation is:
 CGO_ENABLED=1 go test -race -shuffle=on -fullpath -timeout=20m ./...
 ```
 
+The default build excludes the `provenance_testhooks` regressions. Run their
+focused race gate too (also included in `make test` and CI):
+
+```bash
+make test-testhooks
+```
+
 The remaining non-test gates are:
 
 ```bash
